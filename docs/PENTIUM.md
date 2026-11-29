@@ -17,21 +17,21 @@ darauf.
 
 | Ansicht | vorher | nachher | |
 |---|---|---|---|
-| Oszilloskop | 12,5 | 21,3 | +70 % |
-| Spektrum 2D | 11,0 | 26,7 | ×2,4 |
-| Spektrum 3D | 10,1 | 16,2 | +60 % |
-| Mandelbrot | 0,59 | 0,86 | +46 % |
-| Würfel | 1,65 | 2,67 | +62 % |
-| Voxel | 2,97 | 4,30 | +45 % |
-| See | 1,96 | 3,20 | +63 % |
-| Demoszene | 17,2 | 41,6 | ×2,4 |
-| **Gesamtwert** (geometrisches Mittel) | 4,38 | 7,69 | +76 % |
+| Oszilloskop | 12,5 | 23,5 | +88 % |
+| Spektrum 2D | 11,0 | 26,6 | ×2,4 |
+| Spektrum 3D | 10,1 | 24,7 | ×2,4 |
+| Mandelbrot | 0,59 | 0,94 | +59 % |
+| Würfel | 1,65 | 4,92 | ×3,0 |
+| Voxel | 2,97 | 3,86 | +30 % |
+| See | 1,96 | 3,30 | +68 % |
+| Demoszene | 17,2 | 42,9 | ×2,5 |
+| **Gesamtwert** (geometrisches Mittel) | 4,38 | 8,89 | ×2,0 |
 
 Das sind die Zahlen des Benchmarks, der nicht auf den Strahlrücklauf wartet. Beim normalen
-Abspielen, das auf ihn wartet, stieg das Oszilloskop von 11,2 auf 18,2 Bilder pro Sekunde und
-die Demoszene von 15,3 auf 32,8. Kein Teil des Programms ist dafür in Assembler neu geschrieben
-worden. Fast alle Änderungen stecken in der DOS-Schicht, im Mischer und in der Frage, was der
-Renderer überhaupt zeichnen muss.
+Abspielen, das auf ihn wartet, stieg das Oszilloskop von 11,2 auf 20,2 Bilder pro Sekunde und
+die Demoszene von 15,3 auf 33,0. Kein Teil des Programms ist dafür in Assembler neu geschrieben
+worden. Die Änderungen stecken in der DOS-Schicht, im Mischer, in der Frage, was der Renderer
+überhaupt zeichnen muss, und zuletzt in einigen inneren Schleifen des Renderers.
 
 ---
 
@@ -192,7 +192,7 @@ reicht das; das letzte Wort hat der Pentium.
 ## 3. Die Runden
 
 Jede Runde begann mit einem Benchmark auf dem Pentium (nur Runde 6 mit dem Kostenmodell) und
-endete mit einer Änderung, die der nächste Benchmark überprüfte. Die vollständigen Tabellen stehen im [Anhang](#anhang-die-sechs-messungen).
+endete mit einer Änderung, die der nächste Benchmark überprüfte. Die vollständigen Tabellen stehen im [Anhang](#anhang-die-sieben-messungen).
 
 ![Wohin die Zeit eines Bildes ging](img/bench-ms.png)
 
@@ -475,20 +475,42 @@ Framebuffer-Edition änderten sich nur beim Würfel (1,9 % der Pixel, fast alle 
 Streifen des Spektrums) und beim Mandelbrot (höchstens 3 von 255 Stufen). Alle anderen blieben
 bitgenau gleich, auch die vielen Stellen, die `mix` und `dim` benutzen.
 
-**Ergebnis im Modell:**
+**Ergebnis (Messung 7).** Der Würfel stieg von 2,67 auf 4,92 Bilder pro Sekunde (+84 %), seine
+Zeit pro Bild fiel von 374 auf 203 ms. Das 3D-Spektrum stieg von 16,2 auf 24,7 (+52 %), der
+Mandelbrot-Zoom von 0,86 auf 0,94 (+9 %). Auch Oszilloskop und Demoszene wurden etwas schneller
+(21,3 → 23,5 und 41,6 → 42,9), vermutlich durch das gepackte Mischen der Farben; beim
+Oszilloskop sind das vor allem die Leuchtlinien (im Modell 2 ms weniger pro Bild, gemessen 4 ms).
+Der Gesamtwert stieg von 7,69 auf 8,89. Seit dem Start ist die DOS-Edition damit gut doppelt so
+schnell.
 
-| Ansicht | vorher | nachher |
-|---|---|---|
-| Würfel | 336 ms | 161 ms |
-| Mandelbrot | 885 ms | 699 ms |
-| Spektrum 3D | 87 ms | 49 ms |
+Die neue Zeile in `BENCH.TXT` teilt die 183 ms des Würfel-Renderers auf:
 
-Beim Würfel fiel das Füllen von 9,1 auf 0,9 Millionen Takte pro Bild, das Kopieren des
-Mandelbrot-Bilds von 12,8 auf 2,9 und das 3D-Spektrum von 8,1 auf 2,9. Größter Posten ist jetzt
-das gewollte Rechnen am Mandelbrot mit gut einem Drittel. Die Messung auf dem Pentium steht noch
-aus. `BENCH.TXT` teilt die Zeit des Würfels dafür jetzt in drei Teile auf (die Zeile
-`CUBE DRAW` unter den Details): die Texturen der Seiten, die Mandelbrot-Seite (Rechnen und
-Kopieren) und das Füllen.
+```
+CUBE DRAW: FACES  48.1  MANDELBROT 113.7  FILL  16.1
+```
+
+Das Füllen der Seiten, um das es anfangs ging, kostet nur noch 16 ms. Fast zwei Drittel gehen an
+die Mandelbrot-Seite. Überschlagen aus der Mandelbrot-Szene (3,5 Millionen Iterationen und ein
+Bild mit 64.000 Pixeln in gut einer Sekunde) sind davon rund 75 ms das gewollte Rechnen und rund
+40 ms das Kopieren, mehr als das Modell meint: Die Palette allein füllt mit 8 KB den ganzen
+Daten-Cache.
+
+Das Modell lag diesmal so:
+
+| Ansicht | Modell vorher | Modell nachher | Pentium vorher | Pentium nachher |
+|---|---|---|---|---|
+| Würfel | 336 ms | 161 ms | 374 ms | 203 ms |
+| Spektrum 3D | 87 ms | 49 ms | 62 ms | 41 ms |
+| Mandelbrot | 885 ms | 699 ms | 1157 ms | 1065 ms |
+
+Beim Würfel hat es die Ersparnis gut getroffen (175 gegen 171 ms). Beim 3D-Spektrum schätzte es
+sie fast doppelt so hoch (38 gegen 21 ms), beim Mandelbrot doppelt so hoch (186 gegen 92 ms).
+Die Mandelbrot-Szene lässt sich allerdings schlecht vergleichen: Wo der Zoom gerade steht, ist
+bei jedem Lauf anders (siehe die Spalten 1ST und PIC/S).
+
+Eine scheinbare Verschlechterung beim Voxel (4,30 → 3,86) ist keine: Messung 4 war dort ein
+Ausreißer. Ihr erstes Bild brauchte 117 ms statt wie in allen anderen Läufen rund 330 ms, und
+die Messungen 3, 5 und 6 lagen bei 3,68, 3,80 und 3,74.
 
 **Erkenntnis.** Auch der zweite berühmte Trick hätte allein wenig gebracht. Die Zeit steckte zu
 großen Teilen an einer unscheinbaren Stelle, dem Kopieren eines kleinen Bildes, und zwar wegen
@@ -562,15 +584,18 @@ Die folgenden Ideen sind geschätzt, nicht gemessen:
   XY-Figur oder dünnere Linien unter DOS würden helfen.
 - **Die langsamen Ansichten** (Mandelbrot, Voxel, See): Beim Würfel stimmte die Annahme nicht,
   sie seien durch ihre eigentliche Rechnung begrenzt (siehe Runde 6). Voxel und See wären mit
-  dem Kostenmodell als Nächstes zu untersuchen. Beim Würfel ist der feste Rechenanteil für das
-  Mandelbrot-Bild (300.000 Iterationen pro Bild) jetzt der größte Posten; weniger davon hieße
-  mehr Bilder pro Sekunde, aber ein langsamer wechselndes Bild auf dieser Seite.
+  dem Kostenmodell als Nächstes zu untersuchen.
+- **Der Würfel:** Die Mandelbrot-Seite kostet 114 von 183 ms, vor allem durch den festen
+  Rechenanteil von 300.000 Iterationen pro Bild. Inzwischen wird die Seite 3,5-mal pro Sekunde
+  neu fertig. Ein fester Anteil pro *Sekunde* statt pro Bild, etwa für ein bis zwei neue Bilder
+  pro Sekunde, würde den Würfel auf geschätzt gut 6 Bilder pro Sekunde bringen.
 
 ---
 
-## Anhang: die sechs Messungen
+## Anhang: die sieben Messungen
 
 Alle Läufe auf demselben Pentium 133 mit Sound Blaster 16, `RTRACK /B`, 15 Sekunden pro Szene.
+Ab Messung 7 steht unter den Details die Zeile `CUBE DRAW`.
 Bis Runde 3 enthielt die letzte Zeile der Erklärung „as in normal play“, ab Runde 5 den Hinweis
 auf den Mode X; die Zahlen sind gleich gemeint.
 
@@ -655,7 +680,7 @@ LAKE          10.6 321.8  11.4   1.5  20.4   2.8
 DEMO SCENE     2.0  15.6   8.6   1.0  21.1  28.6
 ```
 
-### Messung 4: Festkomma-Mischer (der heutige Standard, Modus 13h)
+### Messung 4: Festkomma-Mischer (Modus 13h)
 
 ```
 RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
@@ -738,5 +763,33 @@ DEMO SCENE     2.1  13.5   8.5   5.5  12.2  26.6
 
 In Messung 5 und 6 steht in der Spalte FPS die Bildrate im Mode X, der auch beim Abspielen nicht
 wartet. Die Spalte 70HZ schätzt dort, was Modus 13h mit Warten schaffen würde.
+
+### Messung 7: Würfel nach Art von Quake 1, Mandelbrot-Kopie und 3D-Spektrum in Festkomma (Modus 13h, heutiger Stand)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  23.5  22.4    42.5     48      -
+SPECTRUM 2D   26.6  26.3    37.5     27      -
+SPECTRUM 3D   24.7  24.3    40.5     49      -
+MANDELBROT    0.94  0.73  1064.9    304   0.31
+CUBE          4.92  4.29   203.4    189   3.46
+VOXEL         3.86  3.20   259.3    342   0.65
+LAKE          3.30  3.26   302.9    310      -
+DEMO SCENE    42.9  32.7    23.3     16      -
+SCORE (GEOMETRIC MEAN OF FPS) 8.89
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   3.0  30.5   8.0   1.0  12.0  20.2
+SPECTRUM 2D    7.1  20.7   8.5   1.2  12.4  21.8
+SPECTRUM 3D    7.5  24.3   7.6   1.1  11.8  19.9
+MANDELBROT     3.61034.2  25.6   1.1  11.2   0.9
+CUBE          10.0 182.5   9.6   1.2  11.7   4.7
+VOXEL          3.7 247.6   6.9   1.1  11.4   3.7
+LAKE           9.7 282.1   9.7   1.5  11.6   3.2
+DEMO SCENE     1.6  12.8   7.9   0.9  12.3  33.0
+CUBE DRAW: FACES  48.1  MANDELBROT 113.7  FILL  16.1
+```
 
 Die Grafiken in diesem Dokument erzeugt `python3 tools/bench_charts.py` aus diesen Zahlen.
