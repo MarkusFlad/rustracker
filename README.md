@@ -81,6 +81,14 @@ cargo run --release --bin fbshot -- www/drozerix_-_neon_techno.mod /tmp/frames 1
 
 ## Dokumentation
 
+- [docs/MOD.md](docs/MOD.md): das MOD-Format und der Replayer: Datei, Patterns, Perioden, Ticks,
+  alle Effektbefehle und das Mischen.
+- [docs/FFT.md](docs/FFT.md): was die FFT macht, wie sie umgesetzt ist und wie daraus Balken,
+  Spektrogramm und 3D-Spektrum werden.
+- [docs/VOXEL.md](docs/VOXEL.md): Voxel Space, die Mandelbrot-Landschaft und der See mit seiner
+  Wellengleichung.
+- [docs/EFFEKTE.md](docs/EFFEKTE.md): Oszilloskop, Mandelbrot-Zoom, Würfel und die Effekte der
+  Demoszene.
 - [docs/DOS.md](docs/DOS.md): wie die DOS-Edition aufgebaut ist (Lader, Protected Mode, Sound
   Blaster, VGA).
 - [docs/PENTIUM.md](docs/PENTIUM.md): wie wir die DOS-Edition auf einem echten Pentium 133
@@ -113,7 +121,8 @@ cargo doc --no-deps --open
 
 Unterstützt werden 15/31-Sample-MODs mit 4 bis 32 Kanälen (M.K., FLT4/8, xCHN, xxCH)
 und die ProTracker-Effekte 0–F. Dazu gehören auch die E-Befehle: Fine Slides, Loop,
-Retrigger, Note Cut/Delay und Pattern Delay.
+Retrigger, Note Cut/Delay und Pattern Delay. Wie das Format und die Effekte im Einzelnen funktionieren, steht in
+[docs/MOD.md](docs/MOD.md).
 
 ## Spektrum-Ansicht
 
@@ -137,6 +146,8 @@ hinten, werden kleiner und blasser und verdecken einander (Maleralgorithmus). Wa
 4 Sekunden ist, wird nicht mehr gezeichnet. In lauten Passagen färben sich die Linien von Grün
 nach Bernstein.
 
+Wie die FFT funktioniert und wie daraus die Bilder werden, erklärt [docs/FFT.md](docs/FFT.md).
+
 ## Mandelbrot-Ansicht
 
 Nach dem Spektrum folgt der Mandelbrot-Zoom. Das Timing kommt direkt
@@ -149,6 +160,8 @@ aus dem Replayer: Position, Zeile, Speed und BPM. Ein Schlag sind 4 Zeilen, ein 
 
 Die Anzeige läuft um die Audio-Ausgabelatenz verzögert, damit Bild und Ton zusammenpassen.
 Doppelklick oder **Fullscreen** füllt den Bildschirm.
+
+Mehr zum Fraktal, zum Regisseur und zu den Rechenwegen in [docs/EFFEKTE.md](docs/EFFEKTE.md#der-mandelbrot-zoom).
 
 ## Songs
 
@@ -174,6 +187,8 @@ die jedes Bild neu gezeichnet wird:
 Der Würfel dreht sich um zwei Achsen, sodass nach und nach jede Seite nach vorne kommt. Auf
 jedem Schlag pulsiert er leicht, auf der Eins jedes Takts etwas stärker.
 
+Wie der Software-Würfel mit perspektivisch korrekten Texturen gezeichnet wird: [docs/EFFEKTE.md](docs/EFFEKTE.md#der-würfel).
+
 ## Voxel-Ansicht
 
 Die fünfte Ansicht macht aus dem Mandelbrot-Zoom eine Landschaft aus Voxeln. Grundlage ist
@@ -194,6 +209,8 @@ Gezeichnet wird mit dem klassischen Voxel-Space-Verfahren: ein Strahl pro Bildsp
 nach hinten über die Höhenkarte, jede Stelle als senkrechter Streifen über dem, was schon näher
 liegt. Der Code steckt in `src/vis_voxel.rs` und `src/voxel_space.rs`; die Karte rechnet der
 SIMD-Kern in den Workern. Beide Editionen nutzen dafür denselben Rust-Renderer (siehe unten).
+
+Wie Voxel Space funktioniert und wie aus dem Fraktal eine Höhenkarte wird: [docs/VOXEL.md](docs/VOXEL.md).
 
 ## See-Ansicht
 
@@ -229,6 +246,8 @@ gibt ihr Song und Worklet-Daten und lässt sie mit `vis_view` nur die jeweilige 
 (Anbindung in `www/rustvis.js`, die auch die Framebuffer-Edition nutzt). So gibt es den
 Algorithmus nur einmal, und er läuft überall als kompiliertes WebAssembly.
 
+Die Wellengleichung, die Steine und das glatte Ufer im Detail: [docs/VOXEL.md](docs/VOXEL.md#der-see).
+
 ## Demoszene-Ansicht
 
 Die siebte Ansicht ist eine Verbeugung vor der Demoszene, in der Tracker und das MOD-Format groß
@@ -247,6 +266,8 @@ Songtitel, die Sample-Namen (in denen Musiker traditionell Grüße versteckt hab
 die Szene. Plasma und Rotozoomer rechnen in den inneren Schleifen nur mit ganzen Zahlen und
 Tabellen und laufen deshalb auch in der DOS-Edition flott. Die Ansicht steckt in
 `src/vis_demo.rs` und wird in allen Editionen von Rust gezeichnet.
+
+Wie Copper-Bars, Plasma, Rotozoomer und Rasterzeilen funktionieren: [docs/EFFEKTE.md](docs/EFFEKTE.md#die-demoszene).
 
 ## Benchmark
 
