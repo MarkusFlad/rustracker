@@ -399,7 +399,8 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
 
 ## Testen
 
-* **Echte Hardware.** Ein Pentium 133 mit 96 MB RAM, VGA und Sound Blaster 16, unter MS-DOS 5.0
+* **Echte Hardware.** Ein Pentium 133 mit 96 MB RAM, einer Hercules Dynamite 128 (PCI, Tseng ET6000)
+  und Sound Blaster 16, unter MS-DOS 5.0
   und im MS-DOS-Modus von Windows 98. Alle Ansichten laufen. Oszilloskop und 2D-Spektrum ruckeln
   leicht, der See braucht beim ersten Aufruf ein paar Sekunden für den Aufbau, die
   Demoszene-Effekte laufen, die Laufschrift aber weniger flüssig als im Emulator; Mandelbrot,
@@ -413,39 +414,10 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
   * Der erste Aufbau des Sees dauerte so lange, dass das Programm eingefroren wirkte. Seitdem
     werden die Uferfunktionen nur einmal pro Zelle berechnet, und ein Wachhund meldet, falls die
     Hauptschleife wirklich hängt.
-  * Der erste Benchmark (noch mit 44,1 kHz) ergab 12,5 Bilder pro Sekunde beim Oszilloskop,
-    11 beim Spektrum und 17 bei der Demoszene. Die Aufteilung zeigte, dass das Mischen im
-    Interrupt 42 % der Rechenzeit brauchte und die FFT bei Spektrum, Würfel und See weitere
-    rund 15 ms pro Bild; die Kopie in den VGA-Speicher dagegen nur 2,5 ms. Seitdem läuft der Ton
-    mit 22 kHz und die FFT über 2048 Werte. Im Testrahmen halbiert das die Befehle für das
-    Mischen und senkt die für die FFT auf etwa ein Viertel.
-  * Der zweite Benchmark ergab 16,7 Bilder pro Sekunde beim Oszilloskop, 19 beim Spektrum und
-    27 bei der Demoszene (Gesamtwert 6,15 statt 4,38). Danach war der Renderer der größte
-    Posten; ein guter Teil davon ging in Knopfleiste, Seitenleiste und das Löschen des ganzen
-    Bildes. Seitdem werden diese nur bei Änderungen gezeichnet und umgerechnet. Im Testrahmen
-    spart das beim Oszilloskop ein Fünftel, bei der Demoszene drei Zehntel der Befehle für das
-    Zeichnen.
-  * Der dritte Benchmark ergab 19,2 Bilder pro Sekunde beim Oszilloskop, 23 beim Spektrum und
-    37 bei der Demoszene (Gesamtwert 6,77). Der Ton brauchte weiter ein Fünftel der Rechenzeit.
-    Seitdem mischt die DOS-Edition in Festkomma: In der inneren Schleife des Mischers gibt es
-    keine Umwandlung von Gleitkomma in ganze Zahlen mehr, und das Ergebnis geht ohne Umweg über
-    Gleitkomma in den DMA-Puffer.
-  * Der vierte Benchmark ergab 21,3 Bilder pro Sekunde beim Oszilloskop, 27 beim Spektrum und
-    42 bei der Demoszene (Gesamtwert 7,69; der Ton noch 12 %). Beim normalen Abspielen gingen
-    durch das Warten auf den Strahlrücklauf aber 15 bis 21 % davon verloren (Spalte 70HZ).
-    Daraufhin kam der Mode X mit drei Seiten dazu, der nicht wartet.
-  * Der fünfte Benchmark, mit dem ersten Mode X, war langsamer: 17,2 statt 21,3 Bilder pro
-    Sekunde beim Oszilloskop, 27,8 statt 41,6 bei der Demoszene. Die Aufteilung zeigte warum:
-    Die Umrechnung auf die Palette brauchte in allen Ansichten rund 9 ms mehr, weil sie gleich
-    nach Ebenen sortiert schrieb, und das Kopieren 2 ms mehr, weil jede Seite das ganze Bild
-    braucht. Seitdem wird wieder in Bildschirmreihenfolge umgerechnet und erst beim Kopieren
-    nach Ebenen zusammengefasst. Der Testrahmen prüft dabei, dass jedes Pixel in der richtigen
-    Ebene an der richtigen Stelle landet.
-  * Der sechste Benchmark, mit dem verbesserten Mode X, ergab 19,0 Bilder pro Sekunde beim
-    Oszilloskop und 33,8 bei der Demoszene. Das ist beim Abspielen kaum mehr als Modus 13h mit
-    Warten (18,2 und 32,8), weil das Kopieren in die Ebenen gut 5 ms kostete. Im Bild war kein
-    Unterschied zu sehen, Störungen gab es in beiden Modi nicht. Seitdem ist Modus 13h wieder
-    der Standard und der Mode X die Option `/X`.
+  * Sechs Benchmarks auf diesem Rechner haben die DOS-Edition danach Schritt für Schritt etwa
+    doppelt so schnell gemacht: Ton mit 22 kHz und eine kleinere FFT, Knopfleiste und
+    Seitenleiste nur bei Änderungen, ein Mischer in Festkomma, und ein Versuch mit dem Mode X.
+    Die ganze Geschichte mit allen Messungen und Erkenntnissen steht in [PENTIUM.md](PENTIUM.md).
 * **Linux-Testrahmen** (`dos/selftest.asm`, `dos/selftest_check.py`). Derselbe Rust-Code läuft
   als 32-Bit-Linux-Programm: Der Interrupt wird simuliert, Port-Zugriffe tun nichts, die
   Ladeadresse ist 0. Das prüft Mischer, Renderer, Palette und Umrechnung und liefert für jede

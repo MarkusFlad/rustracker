@@ -45,7 +45,6 @@ fn main() {
         (58.0, 5, false, "lake2"),
         (64.0, 6, false, "demo"),
     ];
-    let mut view = 0u32;
     let mut spec3d = false;
     let mut t_ms = 0.0;
     let mut next_frame = 0.0;
@@ -86,9 +85,10 @@ fn main() {
         );
         let (st, sv, s3, name) = shots[si];
         if t_ms >= st * 1000.0 - 2500.0 {
-            while view != sv {
-                vis_key(118);
-                view = (view + 1) % 7;
+            let mut presses = 0;
+            while vis_current_view() != sv && presses < 8 {
+                vis_key(118); // the view button steps through the views in its own order
+                presses += 1;
             }
             if spec3d != s3 {
                 vis_key(51);

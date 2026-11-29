@@ -92,23 +92,102 @@ impl Vis {
         }
     }
 
-    /// "SPITZE 440.0 HZ = A-4  -12.3 DB" for the strongest peak between 40 Hz and 5 kHz;
-    /// leaves `t` empty if there is no slot or no peak.
-    pub(crate) fn peak_text(&self, cur: i32, t: &mut TextBuf) {
-        if cur < 0 {
-            return;
-        }
-        let pk = self.spectrum(cur as usize).peak(40.0, 5000.0);
-        if !pk.found {
+    /// "PEAK 440 HZ = A4  -12.3 DB" for the strongest frequency between 40 Hz and 5 kHz
+    /// (see [`Vis::track_peak`]); leaves `t` empty while there is none.
+    pub(crate) fn peak_text(&mut self, cur: i32, t: &mut TextBuf) {
+        self.track_peak(cur);
+        if !self.pk_found {
             return;
         }
         t.s(b"PEAK ");
-        t.dec1(pk.freq);
+        t.num((self.pk_freq + 0.5) as u32, 1, 48); // whole Hz: a bin is 5 to 11 Hz wide
         t.s(b" HZ = ");
-        t.midi(midi_note(pk.freq));
+        t.midi(self.pk_note);
         t.s(b"  ");
-        t.dec1(pk.db);
+        t.dec1(self.pk_db);
         t.s(b" DB");
+    }
+
+    /// Follows the strongest frequency for the peak text, so that it does not jump with
+    /// every block between, say, the bass drum and the bass line: the spectrum is averaged
+    /// over about a quarter of a second, the text moves to another note only after that
+    /// note has been the strongest for 0.3 s, and on the same note the frequency glides.
+    /// A frequency counts as the same note up to 0.8 semitones away: in the bass one FFT
+    /// bin spans several semitones, and a tone between two notes would otherwise flip.
+    /// Works on each new slot `cur` once.
+    pub(crate) fn track_peak(&mut self, cur: i32) {
+        if cur < 0 || !self.playing {
+            return;
+        }
+        let t = self.msgs[cur as usize].t;
+        if self.pk_tv && t == self.pk_t {
+            return; // this slot is done
+        }
+        let dt = if self.pk_tv {
+            clampf((t - self.pk_t) / 1000.0, 0.0, 0.5)
+        } else {
+            0.5
+        };
+        self.pk_t = t;
+        self.pk_tv = true;
+        let sp = self.spectrum(cur as usize);
+        let bw = sp.bin_width();
+        let lo = (40.0 / bw) as usize + 1;
+        let hi = umin(umin((5000.0 / bw) as usize, sp.bins() - 2), SPEC_LEN - 2);
+        let a = (1.0 - exp_neg(dt / 0.25)) as f32;
+        let mut kb = 0;
+        let mut i = lo;
+        while i <= hi + 1 {
+            self.pk_avg[i] += (sp.bin(i) as f32 - self.pk_avg[i]) * a;
+            if i <= hi && (kb == 0 || self.pk_avg[i] > self.pk_avg[kb]) {
+                kb = i;
+            }
+            i += 1;
+        }
+        if kb == 0 || self.pk_avg[kb] < 1e-7 {
+            return; // silence: keep what is shown
+        }
+        // refine between the bins (parabola through the dB values)
+        let pa = power_db(self.pk_avg[kb - 1] as f64);
+        let pb = power_db(self.pk_avg[kb] as f64);
+        let pc = power_db(self.pk_avg[kb + 1] as f64);
+        let den = pa - 2.0 * pb + pc;
+        let off = if den != 0.0 {
+            clampf(0.5 * (pa - pc) / den, -0.5, 0.5)
+        } else {
+            0.0
+        };
+        let f = (kb as f64 + off) * bw;
+        let mf = 69.0 + 12.0 * log2(f / 440.0);
+        let same = self.pk_found && absf(mf - self.pk_note as f64) < 0.8;
+        let note = if same { self.pk_note } else { midi_note(f) };
+        if !self.pk_found || same {
+            // first peak, or the same note: show it, gliding in frequency
+            self.pk_freq = if self.pk_found {
+                self.pk_freq + (f - self.pk_freq) * 0.25
+            } else {
+                f
+            };
+            self.pk_found = true;
+            self.pk_note = note;
+            self.pk_db = pb;
+            self.pk_cand = note;
+            self.pk_since = t;
+            return;
+        }
+        if note != self.pk_cand {
+            self.pk_cand = note;
+            self.pk_since = t;
+        }
+        if t - self.pk_since >= 300.0 {
+            self.pk_note = note; // another note has been the strongest long enough
+            self.pk_freq = f;
+            self.pk_db = pb;
+        } else {
+            // still the old note: its level as it is now
+            let sb = umin((self.pk_freq / bw + 0.5) as usize, hi);
+            self.pk_db = power_db(self.pk_avg[sb] as f64);
+        }
     }
 
     /// The 2D spectrum: log-frequency bars with falling peak markers and, with
@@ -294,7 +373,7 @@ impl Vis {
     }
 
     /// Frequency labels, peak text and title of the big 3D view.
-    fn spec3_labels(&self, s: &Surface, g: &Spec3Geom, cur: i32, fs: i32) {
+    fn spec3_labels(&mut self, s: &Surface, g: &Spec3Geom, cur: i32, fs: i32) {
         let pw = g.plot_w as i32;
         self.freq_labels(
             s,
@@ -480,5 +559,89 @@ pub(crate) fn wf_color(t: f64) -> u32 {
         mix(PHOSPHOR, AMBER, (k - 600) * 256 / 220)
     } else {
         mix(AMBER, WHITE, (k - 820) * 256 / 180)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fft::Fft;
+    use crate::replayer::Player;
+
+    /// The peak text of the spectrum views changes its note far less often than the strongest
+    /// bin of each block does.
+    #[test]
+    fn peak_text_is_steady() {
+        static mut V: Vis = Vis::new();
+        let v = unsafe { &mut *(&raw mut V) };
+        let song = std::fs::read("www/drozerix_-_neon_techno.mod").unwrap();
+        let mut pl = Box::new(Player::empty());
+        let nch = pl.load(song.as_ptr(), song.len(), 44100.0) as usize;
+        let n = nch.min(VIS_CH);
+        let mut fft = Box::new(Fft::empty());
+        fft.setup(4096);
+        let mut ring = vec![0f32; 4096];
+        let mut rpos = 0;
+        let mut mix = vec![0f32; 2048];
+        let mut ch = vec![0f32; nch * 1024];
+        v.event(2);
+        v.set_playing(true);
+        let (mut t, mut ft) = (0.0f64, 0.0f64);
+        let (mut raw_changes, mut shown_changes, mut frames) = (0, 0, 0);
+        let (mut raw_last, mut shown_last) = (-1, -1);
+        for _ in 0..1300 {
+            // about 30 s
+            pl.render(mix.as_mut_ptr(), ch.as_mut_ptr(), 1024);
+            for i in 0..1024 {
+                ring[rpos] = (mix[2 * i] + mix[2 * i + 1]) * 0.5;
+                rpos = (rpos + 1) % 4096;
+            }
+            unsafe { fft.analyse_ring(ring.as_ptr(), 4096, rpos) };
+            t += 1024.0 / 44.1;
+            let slot = v.slot_ptr();
+            unsafe {
+                for c in 0..n {
+                    std::ptr::copy_nonoverlapping(
+                        ch.as_ptr().add(c * 1024),
+                        slot.add(c * 1024),
+                        1024,
+                    );
+                }
+                std::ptr::copy_nonoverlapping(fft.power.as_ptr(), slot.add(SPEC_OFFSET), SPEC_LEN);
+            }
+            v.commit(
+                t,
+                pl.order_pos as u32,
+                pl.row as u32,
+                pl.pattern() as u32,
+                pl.speed,
+                pl.tempo,
+                n as u32,
+                44100.0,
+            );
+            while ft <= t {
+                let cur = v.cur_msg(ft);
+                let mut tb = TextBuf::new();
+                v.peak_text(cur, &mut tb);
+                if cur >= 0 {
+                    let pk = v.spectrum(cur as usize).peak(40.0, 5000.0);
+                    let raw = if pk.found { midi_note(pk.freq) } else { -1 };
+                    raw_changes += (raw != raw_last) as u32;
+                    raw_last = raw;
+                    let shown = if v.pk_found { v.pk_note } else { -1 };
+                    shown_changes += (shown != shown_last) as u32;
+                    shown_last = shown;
+                    frames += 1;
+                }
+                ft += 1000.0 / 30.0;
+            }
+        }
+        let secs = frames as f64 / 30.0;
+        println!(
+            "{frames} frames: note changes per second raw {:.1}, shown {:.1}",
+            raw_changes as f64 / secs,
+            shown_changes as f64 / secs
+        );
+        assert!(shown_changes * 3 < raw_changes && (shown_changes as f64) < 2.0 * secs);
     }
 }

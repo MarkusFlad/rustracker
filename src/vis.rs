@@ -268,6 +268,16 @@ pub struct Vis {
     pub(crate) action_arg: i32,
     pub(crate) ready: bool,
     pub(crate) d_has_e: bool,
+    // the steady peak readout of the spectrum views (see `track_peak`)
+    pub(crate) pk_avg: [f32; SPEC_LEN],
+    pub(crate) pk_t: f64,
+    pub(crate) pk_tv: bool,
+    pub(crate) pk_found: bool,
+    pub(crate) pk_note: i32,
+    pub(crate) pk_cand: i32,
+    pub(crate) pk_since: f64,
+    pub(crate) pk_freq: f64,
+    pub(crate) pk_db: f64,
     // what the last frame left in the framebuffer, so unchanged bar and panel parts are not
     // drawn again (see `frame`), and the areas it changed
     pub(crate) c_valid: bool,
@@ -448,6 +458,15 @@ impl Vis {
             action_arg: 0,
             ready: false,
             d_has_e: false,
+            pk_avg: [0.0; SPEC_LEN],
+            pk_t: 0.0,
+            pk_tv: false,
+            pk_found: false,
+            pk_note: 0,
+            pk_cand: 0,
+            pk_since: 0.0,
+            pk_freq: 0.0,
+            pk_db: 0.0,
             c_valid: false,
             c_off: false,
             c_bar: [0; 10],
@@ -705,6 +724,8 @@ impl Vis {
         self.d_order = -1;
         self.ended = false;
         self.dm_ready = false;
+        self.pk_found = false;
+        self.pk_tv = false;
         // the panel shows the new song
         self.song_gen = if self.song_gen == 0xFFFF_FFFF {
             0

@@ -235,7 +235,7 @@ function setSong(bytes, name) {
   modBytes = new Uint8Array(bytes);
   song = parseMod(modBytes);
   song.file = name;
-  last = null; lastPatKey = '';
+  last = null; lastPatKey = ''; resetPeak();
   renderSamples(); renderOrders(); renderPattern(0, 0);
   $('msg').textContent = `${song.title} · ${song.channels} channels · ${song.order.length} positions`;
   if (node) node.pendingSong = true;
@@ -260,7 +260,7 @@ function stop() {
   playing = false;
   node.port.postMessage({ type: 'play', on: false });
   node.port.postMessage({ type: 'seek', order: 0 });
-  last = null; timeline.length = 0; dir.order = -1; dir.z = 0; renderPattern(song.order[0], 0); renderOrders(0);
+  last = null; timeline.length = 0; dir.order = -1; dir.z = 0; resetPeak(); renderPattern(song.order[0], 0); renderOrders(0);
   updateButtons();
   if (rust) rust.vi.vis_event(2);
 }
@@ -795,15 +795,48 @@ function logBands(p, nb, fMax, binHz) {
   }
   return out;
 }
-/** Dominant frequency (40 Hz .. 5 kHz), refined by parabolic interpolation of the log power, as text. */
-function peakInfo(p, binHz) {
-  let kb = 0;
-  for (let k = Math.ceil(40 / binHz); k < Math.min(p.length - 1, 5000 / binHz); k++) if (p[k] > p[kb]) kb = k;
-  if (!(kb > 0 && p[kb] > 1e-7)) return '';
-  const a = toDb(p[kb - 1]), b = toDb(p[kb]), c = toDb(p[kb + 1]);
-  const f = (kb + 0.5 * (a - c) / (a - 2 * b + c || 1)) * binHz;
-  const midi = Math.round(69 + 12 * Math.log2(f / 440));
-  return `Peak ${f.toFixed(1)} Hz ≈ ${NOTE[((midi % 12) + 12) % 12]}${Math.floor(midi / 12) - 1} · ${b.toFixed(1)} dB`;
+/** State of the steady peak readout (see peakInfo). */
+const pk = { avg: null, t: -1, seq: -1, found: false, note: 0, cand: 0, since: 0, freq: 0, db: 0 };
+/** Forgets the peak readout (new song, stop). */
+function resetPeak() { pk.found = false; pk.t = -1; pk.seq = -1; }
+
+/**
+ * The strongest frequency (40 Hz .. 5 kHz) of message `m` as text, held steady like the Rust
+ * renderer's track_peak (src/vis_spec.rs): the spectrum is averaged over about a quarter of a
+ * second, the text moves to another note only after that note has been the strongest for 0.3 s,
+ * and on the same note (up to 0.8 semitones away) the frequency glides.
+ */
+function peakInfo(m, binHz) {
+  const p = m.spec;
+  if (m.seq !== pk.seq) {
+    const dt = pk.t < 0 ? 0.5 : Math.min(0.5, Math.max(0, (m.t - pk.t) / 1000));
+    pk.t = m.t; pk.seq = m.seq;
+    if (!pk.avg || pk.avg.length !== p.length) pk.avg = new Float32Array(p.length);
+    const lo = Math.floor(40 / binHz) + 1, hi = Math.min(Math.floor(5000 / binHz), p.length - 2);
+    const a = 1 - Math.exp(-dt / 0.25);
+    let kb = 0;
+    for (let k = lo; k <= hi + 1; k++) {
+      pk.avg[k] += (p[k] - pk.avg[k]) * a;
+      if (k <= hi && (kb === 0 || pk.avg[k] > pk.avg[kb])) kb = k;
+    }
+    if (kb > 0 && pk.avg[kb] >= 1e-7) {
+      const pa = toDb(pk.avg[kb - 1]), pb = toDb(pk.avg[kb]), pc = toDb(pk.avg[kb + 1]);
+      const off = Math.max(-0.5, Math.min(0.5, 0.5 * (pa - pc) / (pa - 2 * pb + pc || 1)));
+      const f = (kb + off) * binHz, mf = 69 + 12 * Math.log2(f / 440);
+      const same = pk.found && Math.abs(mf - pk.note) < 0.8;  // in the bass one bin spans several semitones
+      const note = same ? pk.note : Math.round(mf);
+      if (!pk.found || same) {
+        pk.freq = pk.found ? pk.freq + (f - pk.freq) * 0.25 : f;
+        Object.assign(pk, { found: true, note, db: pb, cand: note, since: m.t });
+      } else {
+        if (note !== pk.cand) { pk.cand = note; pk.since = m.t; }
+        if (m.t - pk.since >= 300) Object.assign(pk, { note, freq: f, db: pb });
+        else pk.db = toDb(pk.avg[Math.min(hi, Math.round(pk.freq / binHz))]);
+      }
+    }
+  }
+  if (!pk.found) return '';
+  return `Peak ${pk.freq.toFixed(0)} Hz ≈ ${NOTE[((pk.note % 12) + 12) % 12]}${Math.floor(pk.note / 12) - 1} · ${pk.db.toFixed(1)} dB`;
 }
 const toDb = (v) => 10 * Math.log10(v + 1e-14);
 /** Spectrogram colour 0..1 -> black, deep green, phosphor green, amber, white. */
@@ -873,7 +906,7 @@ function drawSpectrum() {
   let peakText = '';
   if (m) {
     updateBars(logBands(m.spec, nb, fMax, sr / m.fftSize), dt);
-    peakText = peakInfo(m.spec, sr / m.fftSize);
+    peakText = peakInfo(m, sr / m.fftSize);
     if (m.seq !== spec.lastSeq) {
       spec.lastSeq = m.seq;
       spec.hist.push({ t: m.t, v: Float32Array.from(spec.disp) });

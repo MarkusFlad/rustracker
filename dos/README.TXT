@@ -47,8 +47,9 @@ Requirements
     Windows DOS box. Easiest: press F8 while booting and skip EMM386, or use a
     boot floppy without a memory manager.
 
-Tested on a Pentium 133 with 96 MB RAM and a Sound Blaster 16 under MS-DOS
-5.0 and in the MS-DOS mode of Windows 98.
+Tested on a Pentium 133 with 96 MB RAM, a Hercules Dynamite 128 (PCI, Tseng
+ET6000) and a Sound Blaster 16 under MS-DOS 5.0 and in the MS-DOS mode of
+Windows 98.
 
 The program also runs in DOSBox: dosbox -conf dosbox.conf (included).
 

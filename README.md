@@ -81,6 +81,11 @@ cargo run --release --bin fbshot -- www/drozerix_-_neon_techno.mod /tmp/frames 1
 
 ## Dokumentation
 
+- [docs/DOS.md](docs/DOS.md): wie die DOS-Edition aufgebaut ist (Lader, Protected Mode, Sound
+  Blaster, VGA).
+- [docs/PENTIUM.md](docs/PENTIUM.md): wie wir die DOS-Edition auf einem echten Pentium 133
+  gemessen und etwa doppelt so schnell gemacht haben.
+
 Jede öffentliche Funktion ist mit Zweck, Argumenten und Rückgabewert dokumentiert (die CI
 bricht ab, wenn etwas fehlt). Als HTML ansehen:
 
@@ -122,7 +127,9 @@ DFT (`cargo test`).
 Angezeigt werden:
 - Balken auf logarithmischer Frequenzachse (30 Hz bis 20 kHz) mit Spitzenwert-Markern, Skala in dB.
 - Ein mitlaufendes Spektrogramm darunter.
-- Die stärkste Frequenz mit Notenname.
+- Die stärkste Frequenz mit Notenname. Damit sie nicht mit jedem Block zwischen Bassdrum und
+  Bass hin- und herspringt, wird das Spektrum dafür über eine Viertelsekunde gemittelt, und die
+  Anzeige wechselt erst zu einer anderen Note, wenn diese 0,3 Sekunden lang die stärkste war.
 
 Mit **Display: 3D** wird das Spektrum in die Tiefe erweitert. Vorne steht das aktuelle
 Spektrum, dahinter liegen die Spektren der letzten 4 Sekunden. Sie rücken perspektivisch nach
@@ -288,9 +295,10 @@ Mandelbrot-Zoom (WebGL) zum Teil auf der GPU, deren Arbeit in MS nicht enthalten
 wartet der Benchmark nicht auf den Strahlrücklauf, sonst wäre bei
 70 Bildern pro Sekunde Schluss.
 
-Was die Messungen auf dem Pentium 133 gebracht haben, steht in [docs/DOS.md](docs/DOS.md#testen):
-Ton mit 22 kHz, eine kleinere FFT, und Knopfleiste und Seitenleiste werden nur noch neu
-gezeichnet, wenn sich ihr Inhalt ändert (in allen Editionen; der Test
+Wie die Messungen auf dem Pentium 133 die DOS-Edition Schritt für Schritt etwa doppelt so schnell
+gemacht haben, mit allen Zahlen, Irrtümern und Erkenntnissen, erzählt [docs/PENTIUM.md](docs/PENTIUM.md). Kurz:
+Ton mit 22 kHz, eine kleinere FFT, ein Mischer in Festkomma, und Knopfleiste und Seitenleiste
+werden nur noch neu gezeichnet, wenn sich ihr Inhalt ändert (in allen Editionen; der Test
 `cached_frames_match_full_redraws` prüft, dass jedes Bild dabei genau gleich bleibt).
 
 Die Abläufe und die Tabelle stehen in `src/vis_bench.rs` und sind für alle Editionen dieselben:
@@ -367,7 +375,7 @@ und stockt deshalb auch dann nicht. Wie alles zusammenspielt – Lader, Protecte
 der Klänge über DMA zum Sound Blaster – beschreibt [docs/DOS.md](docs/DOS.md); die Kurzanleitung
 für den PC steht in `dos/README.TXT`.
 
-**Auf echter Hardware getestet:** Pentium 133 mit 96 MB RAM, VGA und Sound Blaster 16, unter
+**Auf echter Hardware getestet:** Pentium 133 mit 96 MB RAM, Hercules Dynamite 128 (PCI, Tseng ET6000) und Sound Blaster 16, unter
 MS-DOS 5.0 und im MS-DOS-Modus von Windows 98. Alle Ansichten laufen; Oszilloskop und Spektrum
 ruckeln leicht, der See braucht beim ersten Aufruf ein paar Sekunden, die Demoszene-Effekte
 laufen, die Laufschrift aber weniger flüssig als im Emulator; Mandelbrot, Würfel und Voxel sind

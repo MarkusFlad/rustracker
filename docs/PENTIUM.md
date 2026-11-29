@@ -1,0 +1,632 @@
+# Rust auf dem Pentium 133
+
+## Wie die DOS-Edition doppelt so schnell wurde
+
+Dieses Dokument erzählt, wie die DOS-Edition des Rustrackers auf einem echten Pentium 133 erst
+lief, dann gemessen und dann Schritt für Schritt schneller wurde. Es beschreibt jede Runde mit
+Messung, Vermutung, Änderung und Ergebnis und hält fest, was wir dabei über den Pentium, über
+Messwerkzeuge und über das Optimieren gelernt haben. Auch die Irrtümer gehören dazu.
+
+Wie die DOS-Edition technisch aufgebaut ist (Lader, Protected Mode, Sound Blaster, VGA), steht
+in [DOS.md](DOS.md). Dieses Dokument setzt das nicht voraus, verweist aber an einigen Stellen
+darauf.
+
+![Bilder pro Sekunde im Benchmark, Runde für Runde](img/bench-fps.png)
+
+**Das Ergebnis in Zahlen** (Bilder pro Sekunde auf dem Pentium 133):
+
+| Ansicht | vorher | nachher | |
+|---|---|---|---|
+| Oszilloskop | 12,5 | 21,3 | +70 % |
+| Spektrum 2D | 11,0 | 26,7 | ×2,4 |
+| Spektrum 3D | 10,1 | 16,2 | +60 % |
+| Mandelbrot | 0,59 | 0,86 | +46 % |
+| Würfel | 1,65 | 2,67 | +62 % |
+| Voxel | 2,97 | 4,30 | +45 % |
+| See | 1,96 | 3,20 | +63 % |
+| Demoszene | 17,2 | 41,6 | ×2,4 |
+| **Gesamtwert** (geometrisches Mittel) | 4,38 | 7,69 | +76 % |
+
+Das sind die Zahlen des Benchmarks, der nicht auf den Strahlrücklauf wartet. Beim normalen
+Abspielen, das auf ihn wartet, stieg das Oszilloskop von 11,2 auf 18,2 Bilder pro Sekunde und
+die Demoszene von 15,3 auf 32,8. Kein Teil des Programms ist dafür in Assembler neu geschrieben
+worden. Fast alle Änderungen stecken in der DOS-Schicht, im Mischer und in der Frage, was der
+Renderer überhaupt zeichnen muss.
+
+---
+
+## 1. Ausgangslage
+
+Der Rechner: ein Pentium 133 mit 96 MB RAM, einer Hercules Dynamite 128 (PCI, Grafikchip
+Tseng ET6000, 2 MB Multibank-DRAM) und einem Sound Blaster 16, getestet unter MS-DOS 5.0 und im MS-DOS-Modus von Windows 98. Der Pentium hat
+je 8 KB Cache für Befehle und Daten, dazu den Cache auf der Hauptplatine, und eine x87-FPU, aber
+weder MMX noch SSE.
+
+Das Programm: derselbe Rust-Code wie im Browser, also Replayer, FFT und Framebuffer-Renderer,
+übersetzt für `i586-unknown-linux-gnu` und mit einer DOS-Schicht in Rust und Assembler
+verbunden. Der Renderer zeichnet jedes Bild in ein Array mit 320 × 200 Pixeln zu je 32 Bit
+(RGBA). Die DOS-Schicht rechnet es auf eine Palette mit 256 Farben um und kopiert es in den
+Grafikspeicher. Der Ton entsteht im Interrupt des Sound Blasters.
+
+### Vorgeschichte: der erste Start auf echter Hardware
+
+Vor dem ersten Benchmark lief die DOS-Edition nur in DOSBox. Der erste Start auf dem Pentium
+zeigte Fehler, die der Emulator nie gezeigt hatte:
+
+- **Unter DOS 5.0 kein Ton und ein stehendes Bild.** Die Variable `BLASTER` passte nicht zur
+  Einstellung der Karte, also kam nie ein Interrupt, und weil die Uhr der Anzeige an den
+  Interrupts hängt, stand auch das Bild. Seitdem liest das Programm IRQ und DMA beim
+  Sound Blaster 16 aus der Karte selbst und erklärt, was zu tun ist, wenn kein Interrupt kommt.
+- **Das 3D-Spektrum bewegte sich nicht sichtbar.** Es zeichnet viele kurze Linien, und jede
+  Linie wandelte ihre Endpunkte von Gleitkomma in ganze Zahlen um. Auf der x87-FPU ist das teuer
+  (warum, steht in Runde 3). Seitdem rechnen die Linien unter DOS in Festkomma.
+- **Eine Fläche des Würfels blieb schwarz.** Das Mandelbrot-Bild darauf wurde nie fertig, weil
+  sein Rechenanteil pro Bild zu klein war. Seitdem rechnet es unter DOS in halber Auflösung.
+- **Beim Umschalten auf den See fror alles ein,** bis auf den Ton. Der Aufbau der Landschaft
+  brauchte rund 600 Millionen Befehle in einem einzigen Bild. Seitdem berechnet er die
+  Uferfunktionen nur einmal pro Zelle, und ein Wachhund im Interrupt meldet, wenn die
+  Hauptschleife 30 Sekunden lang kein Bild fertig bekommt.
+
+Danach liefen alle Ansichten, aber eben nicht flüssig: „Oszi ruckelt und Spektrum 2D ruckeln
+leicht“, „die Laufschrift ist im Emulator flüssiger“. Mit solchen Eindrücken lässt sich nicht
+gut optimieren. Man weiß weder, wo die Zeit bleibt, noch, ob eine Änderung etwas gebracht hat.
+
+Zwei Optimierungen aus dieser Zeit beruhten auf Messungen mit callgrind im Linux-Testrahmen
+(siehe unten): Das Oszilloskop zeichnet unter DOS höchstens einen Kurvenpunkt pro Pixelspalte
+(rund 25 % weniger Befehle), und die Demoszene rechnet in ihren inneren Schleifen mit Tabellen
+und ganzen Zahlen (rund 28 % weniger, bei voller Auflösung). Wie viel das auf dem Pentium
+brachte, war unbekannt.
+
+---
+
+## 2. Die Werkzeuge
+
+### Der Benchmark
+
+Der Benchmark (`src/vis_bench.rs`) gehört zum gemeinsamen Renderer und läuft in allen
+Editionen. Unter DOS startet ihn `RTRACK /B` oder die Taste B. Er zeigt jede Szene
+15 Sekunden lang, mit dem Song von Anfang an: Oszilloskop, Spektrum 2D und 3D, Mandelbrot,
+Würfel, Voxel, See und Demoszene. Danach erscheint eine Tabelle, die auch in `BENCH.TXT` steht.
+
+Ein paar Entscheidungen machen ihn aussagekräftiger als eine einfache Bildzählung:
+
+- **Das erste Bild jeder Szene zählt nicht mit,** sondern steht in einer eigenen Spalte
+  (**1ST**). Es enthält den Aufbau der Ansicht, beim See zum Beispiel über 300 ms, und würde
+  den Durchschnitt verfälschen.
+- **MIN** ist die langsamste volle Sekunde. Ein Durchschnitt kann Ruckler verdecken.
+- **Unter DOS wartet der Benchmark nicht auf den Strahlrücklauf.** Sonst stünde bei jeder
+  schnellen Ansicht „70“, und man sähe nicht, wie viel Luft noch ist.
+- **Der Gesamtwert ist das geometrische Mittel** der Bildraten. Beim arithmetischen Mittel
+  würde die Demoszene mit 40 Bildern pro Sekunde alles bestimmen, und eine Verdopplung beim
+  Mandelbrot-Zoom von 0,6 auf 1,2 fiele kaum auf. Im geometrischen Mittel zählt jede
+  Verdopplung gleich viel, egal bei welcher Ansicht.
+- **Die Zeit kommt vom Sound Blaster:** aus der Zahl der Interrupts und dem Stand des
+  DMA-Zählers. Das ist die einzige genaue Uhr, die das Programm ohnehin hat.
+
+### Die Aufschlüsselung mit RDTSC
+
+Eine Bildrate sagt, *dass* etwas langsam ist, aber nicht, *was*. Dafür gibt es unter DOS eine
+zweite Tabelle. Der Pentium hat als erster x86-Prozessor einen Zeitstempelzähler: Der Befehl
+`RDTSC` liefert die Zahl der Takte seit dem Einschalten. `dos/rt.asm` prüft über `CPUID`, ob es
+ihn gibt (auf 386 und 486 fehlt er), und liest ihn als Gleitkommazahl:
+
+```nasm
+rt_tsc:                         ; () -> CPU clock cycles since reset, as a double (in st0)
+    rdtsc
+    push edx
+    push eax
+    fild qword [esp]
+    add esp, 8
+    ret
+```
+
+Die Hauptschleife liest den Zähler zwischen den Stufen jedes Bildes und summiert pro Szene:
+
+| Spalte | Stufe |
+|---|---|
+| IN | Audiodaten des letzten Blocks in den Renderer übernehmen, bei Spektrum, Würfel und See mit FFT |
+| DRAW | der Rust-Renderer |
+| PAL | Palette wählen (alle acht Bilder) und das Bild auf Palettenindizes umrechnen |
+| VGA | Palette schreiben und das Bild in den Grafikspeicher kopieren |
+| SND% | Anteil der Zeit im Sound-Interrupt; der Interrupt zählt seine Takte selbst |
+| 70HZ | geschätzte Bildrate mit Warten auf den Strahlrücklauf |
+
+Die Taktfrequenz misst das Programm selbst: Takte geteilt durch Abspielzeit über den ganzen
+Benchmark. Bei jedem Lauf kam „134 MHz“ heraus. Das war gleichzeitig die Kontrolle, dass die
+Messung stimmt.
+
+Die Spalte 70HZ beruht auf einer einfachen Überlegung. Wer auf den Strahlrücklauf wartet,
+beginnt jedes Bild direkt nach einem Rücklauf. Ein Bild, das t Millisekunden rechnet, dauert
+dann aufgerundet ein Vielfaches von 1/70 s (14,3 ms): 15 ms Rechenzeit werden zu 28,6 ms. Diese
+Rundung rechnet das Programm für jedes gemessene Bild nach.
+
+Eine Feinheit: Der Interrupt kommt, wann er will, also mitten in irgendeiner Stufe. Seine Zeit
+steckt deshalb anteilig in IN, DRAW, PAL und VGA. Wer wissen will, wie lange der Renderer
+*ohne* Ton braucht, multipliziert DRAW mit (1 − SND%). So entstand auch die zweite Grafik
+weiter unten.
+
+### callgrind im Testrahmen
+
+Der Linux-Testrahmen (`dos/selftest.asm`) lässt denselben Rust-Code als 32-Bit-Linux-Programm
+laufen, ohne Hardware: Der Interrupt wird simuliert, Port-Zugriffe tun nichts. Mit Valgrind
+(`--tool=callgrind`) zählt er die Befehle jeder Funktion. Das ist schnell, wiederholbar und
+geht ohne den Pentium. Es hat aber zwei Haken, die wir erst durch die Messungen auf dem echten
+Rechner richtig verstanden haben:
+
+1. **Der Testrahmen zeichnet 70 Bilder pro Sekunde,** der Pentium nur 12. Der Ton kostet pro
+   Sekunde gleich viel, egal wie viele Bilder gezeichnet werden. Im Testrahmen machte das
+   Mischen deshalb nur 10 % der Befehle aus. Auf die 12 Bilder pro Sekunde des Pentium
+   umgerechnet wären es rund 47 % gewesen, ziemlich genau die gemessenen 42 %. callgrind hatte
+   nicht falsch gezählt; die Anteile hingen von der Bildrate des Testrahmens ab.
+2. **Befehle sind keine Takte.** Ein Befehl, der den Rundungsmodus der FPU umschaltet, zählt
+   für callgrind so viel wie eine Addition. Ein Schreibzugriff, der am Cache vorbeigeht, auch.
+   Runde 3 und 4 zeigen, wie weit das auseinanderliegen kann.
+
+Kurz gesagt: Der Testrahmen sagt zuverlässig, *was* sich durch eine Änderung ändert, aber nicht,
+*wie teuer* es auf dem Pentium ist.
+
+---
+
+## 3. Die Runden
+
+Jede Runde begann mit einem Benchmark auf dem Pentium und endete mit einer Änderung, die der
+nächste Benchmark überprüfte. Die vollständigen Tabellen stehen im [Anhang](#anhang-die-sechs-messungen).
+
+![Wohin die Zeit eines Bildes ging](img/bench-ms.png)
+
+### Runde 1: Der Ton kostet 42 %
+
+**Messung.** 12,5 Bilder pro Sekunde beim Oszilloskop, 11,0 beim Spektrum 2D, 17,2 bei der
+Demoszene, Gesamtwert 4,38. Das Oszilloskop brauchte rund 80 ms pro Bild:
+
+| | ms pro Bild (Oszilloskop) | Anteil |
+|---|---|---|
+| Sound-Interrupt | ~34 | 42 % |
+| Renderer (ohne Interrupt) | ~33 | 41 % |
+| Palette und Umrechnung | ~9 | 11 % |
+| Audiodaten | ~3 | 4 % |
+| VGA-Kopie | ~1,4 | 2 % |
+
+**Die Überraschung.** Vor der Messung hatte ich geschätzt, das Mischen von vier Kanälen koste
+„ein paar Prozent“. Daraus hatte ich sogar geschlossen, dass eine Gravis Ultrasound, die in
+Hardware mischt, kaum etwas bringen würde. Beides war falsch. Der Sound-Interrupt brauchte 42 %
+der Rechenzeit, und zwar in jeder Ansicht. Rechnet man nach, sind das rund 1300 Takte für
+jeden Stereo-Frame bei 44 100 Frames pro Sekunde.
+
+**Die zweite Auffälligkeit.** Bei Spektrum, Würfel und See brauchte die Übernahme der
+Audiodaten rund 30 ms statt 6 ms. Das ist die FFT über 4096 Werte, die dort jedes zweite Mal
+läuft. Im Testrahmen brauchte eine FFT rund 1,3 Millionen Befehle, gut 50 pro Butterfly.
+
+**Was keine Rolle spielte:** die Kopie des ganzen Bildes in den Grafikspeicher mit 2,4 ms samt
+Interrupt, also rund 1,4 ms ohne. Das sind grob 45 MB/s, ein Drittel dessen, was der PCI-Bus mit
+32 Bit und 33 MHz theoretisch schafft. Die Hercules Dynamite 128 mit dem ET6000 von Tseng galt
+schon 1996 als besonders schnelle Karte für DOS-Grafik. Die Idee, nur geänderte Teile zur Karte
+zu schicken, war damit vom Tisch, bevor sie umgesetzt war.
+
+**Änderung.**
+- Der Sound Blaster 16 spielt mit 22 050 statt 44 100 Hz. Das halbiert die Arbeit des
+  Mischers. Klanglich ist der Unterschied bei MOD-Dateien gering: Ihre Samples haben selten mehr
+  als 16 kHz Abtastrate, und Frequenzen über 11 kHz kommen in ihnen kaum vor. 44,1 kHz gibt es
+  weiter mit `/H`.
+- Bei 22 kHz reicht eine FFT über 2048 Werte. Sie umfasst dieselben 93 ms Musik wie 4096 Werte
+  bei 44,1 kHz und hat dieselbe Auflösung von 10,8 Hz pro Wert, kostet aber weniger als die
+  Hälfte (N·log N: 2048·11 statt 4096·12). Weil der Renderer die Werte einer FFT über 4096 Punkte
+  erwartet, verteilt die DOS-Schicht die 1025 Werte auf 2049 und interpoliert dazwischen. So
+  musste am Renderer nichts geändert werden.
+- Sichtbare Nebenwirkungen: Das Oszilloskop zeigt einen doppelt so langen Ausschnitt, weil es
+  eine feste Zahl von Samples zeigt, und das Spektrum endet bei 11 statt 20 kHz.
+
+**Ergebnis (Messung 2).** Oszilloskop 16,7 (+34 %), Spektrum 2D 19,1 (+74 %), Demoszene 27,0
+(+57 %), Gesamtwert 6,15 (+40 %). Der Ton brauchte noch 21 %, die Übernahme der Audiodaten bei
+den Spektrum-Ansichten noch 11 statt 30 ms.
+
+**Erkenntnis.** Der Gewinn war größer als geschätzt, und zwar überall, auch beim Renderer.
+Der Grund: Die Zeit des Interrupts steckt in allen Stufen. Wird der Interrupt kürzer, wird
+jede Stufe kürzer, nicht nur „der Ton“. Eine Optimierung am Interrupt wirkt wie eine
+schnellere CPU für den Rest des Programms.
+
+### Runde 2: Der Renderer zeichnet zu viel
+
+**Messung.** Jetzt war der Renderer der größte Posten: rund 35 ms von 60 beim Oszilloskop. Der
+Testrahmen zeigte, wohin seine Befehle gingen. Rund 15 % gingen in Knopfleiste und Seitenleiste
+mit Order-Liste und Pattern-Zeilen, gut 10 % ins Löschen des ganzen Bildes. Beides
+wurde in jedem Bild neu gezeichnet, obwohl sich die Knopfleiste fast nie ändert und die
+Pattern-Zeilen nur achtmal pro Sekunde.
+
+**Änderung.** Der Renderer merkt sich, was er im letzten Bild gezeichnet hat, und zeichnet nur
+noch, was sich geändert hat:
+
+- **Die Ansicht** wird in jedem Bild gelöscht und neu gezeichnet, aber nicht mehr das ganze
+  Bild.
+- **Die Knopfleiste** hat einen Schlüssel aus allem, wovon sie abhängt: Wiedergabe, Ansicht,
+  3D, Auflösung, Loop, Vollbild, Bildgröße und Schriftgröße. Ist er gleich, bleiben ihre Pixel
+  vom letzten Bild stehen.
+- **Die Seitenleiste** hat zwei Schlüssel. Titel und Order-Liste ändern sich nur bei einer neuen
+  Position oder einem neuen Song. Statuszeile und Pattern-Zeilen ändern sich mit jeder Zeile und
+  werden dann allein neu gezeichnet, in denselben Schritten wie beim vollständigen Zeichnen.
+- **Der Renderer meldet die geänderten Bereiche** (`vis_dirty_rect`). Die DOS-Schicht rechnet
+  nur sie auf die Palette um und kopiert nur sie in den Grafikspeicher. Ändert sich die Palette,
+  wird alles umgerechnet, weil dann jeder Index anders sein kann.
+
+Solche Zwischenspeicher sind eine klassische Quelle für Fehler: Reste alter Bilder, eine
+Statuszeile, die nicht mitläuft. Deshalb gibt es zwei Prüfungen. Der Rust-Test
+`cached_frames_match_full_redraws` lässt zwei Renderer nebeneinander laufen, einen mit und einen
+ohne Zwischenspeicher. Er geht mit ihnen durch alle Ansichten, zwei Bildgrößen, Tastendrücke,
+Vollbild und Benchmark und vergleicht jedes Bild Pixel für Pixel. Der Testrahmen prüft auf
+Wunsch bei jedem Bild, dass die teilweise Umrechnung genau dasselbe ergibt wie eine
+vollständige. Beides läuft in der CI. Die Referenzbilder des Browsers blieben dabei bitgleich.
+
+**Ergebnis (Messung 3).** Oszilloskop 19,2 (+15 %), Spektrum 2D 23,1 (+21 %), Demoszene 36,7
+(+36 %), Gesamtwert 6,77. Die langsamen Ansichten blieben fast gleich: Bei ihnen kostet die
+Ansicht selbst so viel, dass Leiste und Tabelle nicht ins Gewicht fallen.
+
+**Erkenntnis.** Die schnellste Arbeit ist die, die gar nicht gemacht wird. Und: Ohne
+automatische Prüfung hätten wir uns an diese Änderung kaum herangetraut.
+
+### Runde 3: Warum der Pentium beim Umwandeln stolpert
+
+**Messung.** Der Ton brauchte immer noch ein Fünftel der Rechenzeit. Pro Stereo-Frame waren das
+rund 1250 Takte, genauso viele wie vorher: 22 kHz hatten die Zahl der Frames halbiert, nicht
+ihre Kosten.
+
+**Vermutung.** Der Mischer rechnete wie im Browser mit Gleitkomma. Für jedes Sample jedes Kanals
+macht er:
+
+1. die Position (eine `f64`-Zahl) in einen Index umwandeln,
+2. zwei Sample-Bytes laden und linear interpolieren,
+3. mit der Lautstärke multiplizieren und in die Summe einrechnen.
+
+Am Ende des Blocks wandelt die DOS-Schicht jede Summe in einen 16-Bit-Wert um. Multiplikation
+und Addition sind auf der FPU des Pentium schnell. Teuer ist die Umwandlung in eine ganze Zahl,
+also Schritt 1 und das Ende. Rust schreibt dafür `as`, und `as` schneidet ab, während die x87-FPU
+von sich aus rundet. Der Compiler muss deshalb den Rundungsmodus umschalten, umwandeln und
+zurückschalten, und weil Rusts `as` bei zu großen Werten sättigt, kommen noch Vergleiche dazu.
+Im übersetzten Programm sieht das so aus:
+
+```
+fldcw   0x4c(%esp)      ; Rundungsmodus: abschneiden
+fistpll 0xe0(%esp)      ; umwandeln (64 Bit)
+fldcw   0x1c(%esp)      ; Rundungsmodus zurück
+...                     ; Vergleiche für die Sättigung
+```
+
+`FLDCW` ist auf dem Pentium langsam und bremst die folgenden FPU-Befehle aus. Zusammen mit den
+Vergleichen kostet eine Umwandlung grob geschätzt einige Dutzend Takte. Das Gleiche hatte schon das 3D-Spektrum gebremst (siehe
+Vorgeschichte).
+
+**Änderung.** Nur für DOS (`#[cfg(dos)]`) gibt es einen zweiten Mischer, der in ganzen Zahlen
+rechnet (`Player::render_int`): die Position als ganze Zahl plus 32-Bit-Bruchteil, die
+Lautstärke in 1/32768, das Panorama in 1/4096, die Summe in 32 Bit. Die innere Schleife:
+
+```rust
+let smp = (a << 8) + (((b - a) * (fr >> 16) as i32) >> 8); // interpolieren
+let v = smp * g >> 15;                                     // Lautstärke
+*o += v * gl >> 12;                                        // links
+*((o as usize + 4) as *mut i32) += v * gr >> 12;           // rechts
+let nf = fr + sf;                     // Position weiter; der Überlauf des
+ip += si + if nf < fr { 1 } else { 0 }; // Bruchteils ist der Übertrag
+fr = nf;
+```
+
+Die Schritte sind dieselben wie beim Gleitkomma-Mischer: lineare Interpolation, Loops, die
+Lautstärkerampe von 2 % pro Sample (in Festkomma `(target - g) * 41 >> 11`). Umgewandelt wird
+nur noch einmal pro Tick und Kanal, wenn der Zustand aus den Gleitkommazahlen des Replayers
+geladen und am Ende zurückgeschrieben wird. Effekte und Sequencer bleiben damit unverändert.
+Die DOS-Schicht begrenzt die Summen nur noch auf 16 Bit, ganz ohne FPU.
+
+Damit der neue Mischer nicht anders klingt, lässt der Testrahmen beide nebeneinander laufen
+(Ansicht 10) und vergleicht sie. Über 60 Sekunden liegt der Unterschied bei vier Songs 50 bis
+54 dB unter dem Signal. Das ist weniger als das Rauschen der 8-Bit-Samples selbst, die nur gut
+48 dB Dynamik haben. Wäre die Tonhöhe auch nur minimal falsch, liefen die beiden Mischer über
+eine Minute auseinander, und der Abstand bräche ein. Auch dieser Vergleich läuft in der CI.
+
+**Ergebnis (Messung 4).** Der Ton fiel von 21 auf 12 %, pro Stereo-Frame von rund 1250 auf rund
+730 Takte. Alle Ansichten wurden 10 bis 19 %
+schneller, auch die langsamen: Oszilloskop 21,3, Spektrum 2D 26,7, Demoszene 41,6, Mandelbrot
+0,86, Gesamtwert 7,69. Im Testrahmen waren es nur 24 % weniger Befehle für das Mischen, auf dem
+Pentium aber 42 % weniger Zeit. Den Unterschied machen die weggefallenen Umschaltungen des
+Rundungsmodus, die callgrind nicht als teuer erkennt.
+
+**Erkenntnis.** Auf dem Pentium ist nicht Gleitkomma an sich langsam, sondern der Übergang
+zwischen Gleitkomma und ganzen Zahlen. Wer ihn aus der inneren Schleife bekommt, gewinnt.
+
+### Runde 4 und 5: Mode X, ein Lehrstück
+
+**Messung.** Die Spalte 70HZ zeigte jetzt deutlich, was das Warten auf den Strahlrücklauf
+kostet. Bei der Demoszene kamen beim normalen Abspielen nur 32,8 statt 41,6 Bilder pro Sekunde
+an (21 % weniger), beim Oszilloskop 18,2 statt 21,3 (15 % weniger). Je schneller die Bilder
+werden, desto mehr fällt die Rundung auf ganze 1/70 s ins Gewicht.
+
+**Die Idee.** Der „Mode X“ der VGA, mit dem Demos und Spiele der 90er gearbeitet haben, hat
+mehrere Bildseiten. Drei Register machen aus den 256 KB Grafikspeicher vier Ebenen. Man
+zeichnet in eine unsichtbare Seite und stellt dann nur die Startadresse der Anzeige um; die
+Karte übernimmt sie beim nächsten Strahlrücklauf. Es gibt kein Warten und kein Zerreißen, und
+die Bildzeiten werden gleichmäßiger, was der Laufschrift helfen sollte. Das Programm bekam drei
+Seiten bei 0, 16 KB und 32 KB. Weil sich so nur das obere Byte der Startadresse ändert, kann die
+Karte keine halb geschriebene Adresse übernehmen.
+
+Im Mode X liegt Pixel (x, y) in Ebene x mod 4. Der erste Versuch sortierte die Pixel deshalb
+schon bei der Umrechnung auf die Palette nach Ebenen: Pixel x ging an Stelle
+(x mod 4) · 16000 + 80 · y + x/4. Dann hätte jede Ebene in einem Stück kopiert werden können.
+
+**Ergebnis (Messung 5): langsamer.** Oszilloskop 17,2 statt 21,3, Demoszene 27,8 statt 41,6. Die
+Aufschlüsselung zeigte sofort, woran es lag. Die Umrechnung auf die Palette brauchte in *allen*
+Ansichten rund 9 ms mehr, fast genau doppelt so viel wie vorher, und das Kopieren 2 ms mehr.
+
+**Warum.** Der Daten-Cache des Pentium nimmt beim Schreiben keine neuen Daten auf: Ein
+Schreibzugriff auf eine Adresse, die nicht schon im Cache ist, geht direkt nach außen. Bei der
+fortlaufenden Ablage landen aufeinanderfolgende Bytes nebeneinander, das schafft der Rest des
+Speichersystems gut. Bei der sortierten Ablage ging jedes Byte abwechselnd in einen von vier
+Bereichen, die 16 KB auseinanderliegen. Das kostete auf dem Pentium grob 20 bis 30 Takte mehr
+pro Pixel. Auf einem modernen Rechner mit großen Caches, die auch beim Schreiben laden, wäre das
+kaum aufgefallen. Der Testrahmen zählte praktisch dieselbe Zahl von Befehlen.
+
+**Korrektur.** Die Umrechnung schreibt wieder fortlaufend. Erst beim Kopieren fasst
+`gather_plane` je vier Pixel einer Ebene, die im Puffer vier Bytes auseinanderliegen, zu einem
+32-Bit-Zugriff zusammen:
+
+```rust
+let b0 = *(src as *const u8) as u32;
+let b1 = *((src + 4) as *const u8) as u32;
+let b2 = *((src + 8) as *const u8) as u32;
+let b3 = *((src + 12) as *const u8) as u32;
+*((dst + i * 4) as *mut u32) = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+```
+
+Gelesen wird so verstreut, aber Lesezugriffe nimmt der Cache auf. Der Testrahmen prüft seitdem
+bei jedem Bild, dass jedes Pixel in der richtigen Ebene an der richtigen Stelle landet.
+
+**Ergebnis (Messung 6).** Die Umrechnung war wieder so schnell wie vorher (8 ms). Das Kopieren
+kostete aber 5,5 bis 6 ms statt rund 1 ms im Modus 13h. Im Modus 13h werden nur die geänderten
+Bereiche kopiert, im Mode X braucht jede der drei Seiten das ganze Bild, und das Zusammenfassen
+kostet zusätzlich. Unterm Strich:
+
+| beim Abspielen | Modus 13h | Mode X |
+|---|---|---|
+| Oszilloskop | 18,2 | 19,0 |
+| Demoszene | 32,8 | 33,8 |
+
+Drei bis vier Prozent mehr, und im Bild war kein Unterschied zu sehen. Störungen gab es in
+keinem der beiden Modi, auch das befürchtete Zerreißen im Modus 13h nicht. Deshalb ist
+Modus 13h wieder der Standard, und der Mode X ist die Option `/X`, interessant zum Vergleichen.
+
+**Erkenntnis.** Ein Trick, der in jedem Buch steht, muss sich auf der eigenen Hardware nicht
+lohnen. Ob er sich lohnt, hängt hier an einer schnellen PCI-Karte (dem ET6000), die das Kopieren billig
+macht, und an einem Cache, der beim Schreiben nicht lädt. Ohne die Aufschlüsselung hätten wir
+nur gesehen, *dass* es langsamer wurde. Mit ihr war in Minuten klar, *warum*.
+
+---
+
+## 4. Was wir über den Pentium gelernt haben
+
+- **Der Übergang von Gleitkomma zu ganzen Zahlen ist teuer,** nicht das Gleitkomma selbst. Rusts
+  `as` braucht auf der x87-FPU zwei Umschaltungen des Rundungsmodus mit dem langsamen `FLDCW`. Festkomma in den inneren Schleifen hat dreimal geholfen: bei den Linien, beim
+  3D-Spektrum und beim Mischer.
+- **Der Daten-Cache lädt beim Schreiben nicht.** Verstreute Schreibzugriffe sind deutlich
+  teurer als fortlaufende. Verstreut lesen ist dagegen in Ordnung.
+- **8 KB Daten-Cache sind wenig.** Ein Bild in RGBA hat 256 KB, die FFT über 4096 Werte arbeitet
+  auf 32 KB. Alles, was die Datenmenge pro Bild verkleinert, hilft doppelt.
+- **Die Grafikkarte war nie das Problem.** Die Hercules Dynamite 128 nahm das ganze Bild
+  (64 000 Bytes) in rund 1,4 ms an. Mit einer ISA-Karte, die oft nur wenige MB/s schafft, wäre
+  das ganz anders gewesen; dort hätte sich das Kopieren nur der geänderten Bereiche viel mehr
+  gelohnt, und der Mode X vermutlich auch nicht. Die „128 Bit“ im Namen beschreiben übrigens den
+  internen Datenweg des Grafikbeschleunigers; der Weg vom Prozessor zur Karte ist der PCI-Bus mit
+  32 Bit.
+- **Der Interrupt bremst alles.** Was im Interrupt läuft, fehlt jeder anderen Stufe. Darum
+  brachten die Änderungen am Ton jedes Mal mehr als geschätzt, auch bei den langsamen Ansichten.
+
+## 5. Was wir über das Optimieren gelernt haben
+
+- **Messen statt schätzen.** Meine Schätzung für den Ton lag um den Faktor zehn daneben. Erst
+  die Messung auf dem echten Rechner hat die Reihenfolge der Arbeit bestimmt.
+- **Auf dem Zielrechner messen.** DOSBox und callgrind sind unverzichtbar zum Entwickeln und
+  für die CI, aber ihre Zahlen sind nicht die des Pentium. Der Testrahmen sagt, was sich
+  ändert; wie teuer es ist, sagt nur der Pentium.
+- **Aufschlüsseln, nicht nur zählen.** Die Bildrate allein hätte beim ersten Mode X nur
+  „langsamer“ gesagt. Die Aufteilung nach Stufen zeigte sofort die Umrechnung als Ursache.
+- **Ein Maß, das alle Ansichten fair gewichtet.** Das geometrische Mittel verhindert, dass die
+  schnellste Ansicht das Ergebnis bestimmt.
+- **Prüfungen machen Mut.** Bitgenaue Referenzbilder, der Vergleich mit und ohne Zwischenspeicher,
+  die Prüfung der teilweisen Umrechnung und der Klangvergleich der Mischer haben jede Änderung
+  abgesichert. Ohne sie hätte jede Runde mit der Frage geendet, ob jetzt irgendwo etwas kaputt
+  ist.
+- **Bewusst abwägen.** 22 kHz statt 44,1 kHz ist ein Tausch von Klangreserve gegen Tempo, der
+  bei MOD-Dateien kaum etwas kostet. Er ist als Option umkehrbar und dokumentiert.
+- **Die Messfehler kennen.** Jede Runde war ein einzelner Lauf mit 15 Sekunden pro Szene. Der
+  Würfel schwankte zwischen zwei Läufen ohne passende Änderung um 4 %. Unterschiede in dieser
+  Größe sind kein Ergebnis.
+
+---
+
+## 6. Was noch ginge
+
+Die folgenden Ideen sind geschätzt, nicht gemessen:
+
+- **Palettenumrechnung:** Bei der Demoszene ist sie mit knapp 8 von 24 ms ein Drittel des
+  Bildes, weil im Plasma fast jedes Pixel eine andere Farbe hat. Eine engere Schleife ohne
+  Bereichsprüfungen könnte etwa 10 % bringen.
+- **Der restliche Ton (12 %):** Er kommt vor allem von den Kanalsignalen für die Anzeige, die
+  noch als Gleitkomma geschrieben werden, und von den Kopien für den Renderer. Als 16-Bit-Werte
+  oder nur jedes zweite Sample wären sie billiger.
+- **Mode X mit weniger Kopierarbeit:** Jede Seite bräuchte nur die Bereiche, die sich seit ihrem
+  letzten Einsatz vor drei Bildern geändert haben. Dann könnte der Mode X den Modus 13h
+  schlagen.
+- **Das Oszilloskop selbst:** Es zeichnet viele Linien mit Leuchteffekt. Weniger Punkte in der
+  XY-Figur oder dünnere Linien unter DOS würden helfen.
+- **Die langsamen Ansichten** (Mandelbrot, Würfel, Voxel, See) sind durch ihre eigentliche
+  Rechnung begrenzt. Dort helfen nur weniger Auflösung oder weniger Details.
+
+---
+
+## Anhang: die sechs Messungen
+
+Alle Läufe auf demselben Pentium 133 mit Sound Blaster 16, `RTRACK /B`, 15 Sekunden pro Szene.
+Bis Runde 3 enthielt die letzte Zeile der Erklärung „as in normal play“, ab Runde 5 den Hinweis
+auf den Mode X; die Zahlen sind gleich gemeint.
+
+### Messung 1: Ausgangsstand (44,1 kHz, Gleitkomma-Mischer, FFT über 4096 Werte)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  12.5  11.7    80.3     69      -
+SPECTRUM 2D   11.0  10.8    90.5     68      -
+SPECTRUM 3D   10.1  9.68    98.7     75      -
+MANDELBROT    0.59  0.44  1689.2    954   0.33
+CUBE          1.65  1.42   604.2    493   1.02
+VOXEL         2.97  1.95   337.0    192   0.53
+LAKE          1.96  1.94   510.2    532      -
+DEMO SCENE    17.2  16.0    58.3     46      -
+SCORE (GEOMETRIC MEAN OF FPS) 4.38
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   5.7  57.2  15.0   2.4  42.1  11.2
+SPECTRUM 2D   31.2  41.0  15.8   2.4  43.6  10.1
+SPECTRUM 3D   29.7  52.6  13.4   2.6  41.7   9.4
+MANDELBROT     4.51663.3  17.7   2.6  41.4   0.6
+CUBE          31.5 552.0  17.4   2.9  42.4   1.6
+VOXEL          5.3 314.6  14.6   2.4  41.7   2.9
+LAKE          29.9 458.8  18.1   3.4  42.6   1.9
+DEMO SCENE     6.0  32.9  16.8   2.6  42.3  15.3
+```
+
+### Messung 2: 22 kHz, FFT über 2048 Werte
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  16.7  15.8    60.0     51      -
+SPECTRUM 2D   19.1  18.7    52.2     47      -
+SPECTRUM 3D   14.2  12.7    70.7     77      -
+MANDELBROT    0.69  0.60  1443.4    722   0.25
+CUBE          2.43  2.00   411.7    339   1.12
+VOXEL         3.53  2.67   283.2    163   0.60
+LAKE          2.82  2.74   354.4    343      -
+DEMO SCENE    27.0  23.5    37.1     25      -
+SCORE (GEOMETRIC MEAN OF FPS) 6.15
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   4.2  44.1  10.3   1.3  20.8  15.1
+SPECTRUM 2D   10.6  29.9  10.0   1.6  21.2  17.0
+SPECTRUM 3D   11.3  48.5   9.4   1.4  20.2  12.9
+MANDELBROT     5.11407.8  29.2   1.3  20.0   0.7
+CUBE          11.2 386.3  12.2   2.3  20.3   2.4
+VOXEL          4.6 267.0   9.9   1.9  20.2   3.5
+LAKE          10.8 328.4  13.3   1.4  20.5   2.8
+DEMO SCENE     2.7  21.7  11.0   1.6  21.4  23.4
+```
+
+### Messung 3: Knopfleiste und Seitenleiste nur bei Änderungen
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  19.2  17.8    52.2     52      -
+SPECTRUM 2D   23.1  22.7    43.2     38      -
+SPECTRUM 3D   15.2  13.1    65.8     85      -
+MANDELBROT    0.72  0.59  1386.2    641   0.33
+CUBE          2.33  2.06   429.1    353   1.33
+VOXEL         3.68  2.71   271.6    385   0.53
+LAKE          2.90  2.85   345.4    333      -
+DEMO SCENE    36.7  29.7    27.3     30      -
+SCORE (GEOMETRIC MEAN OF FPS) 6.77
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   3.8  38.1   9.0   1.3  20.6  16.6
+SPECTRUM 2D    8.6  24.9   8.6   1.1  21.1  19.8
+SPECTRUM 3D   10.5  46.3   7.9   1.1  20.0  13.8
+MANDELBROT     5.11334.9  45.0   1.2  20.0   0.7
+CUBE          11.6 406.2  10.2   1.7  20.3   2.3
+VOXEL          4.5 257.9   8.2   1.2  20.2   3.6
+LAKE          10.6 321.8  11.4   1.5  20.4   2.8
+DEMO SCENE     2.0  15.6   8.6   1.0  21.1  28.6
+```
+
+### Messung 4: Festkomma-Mischer (der heutige Standard, Modus 13h)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  21.3  20.3    46.9     46      -
+SPECTRUM 2D   26.7  26.2    37.5     52      -
+SPECTRUM 3D   16.2  14.4    61.6     77      -
+MANDELBROT    0.86  0.66  1157.1    572   0.37
+CUBE          2.67  2.27   374.0    315   1.24
+VOXEL         4.30  3.03   232.4    117   0.66
+LAKE          3.20  3.17   312.3    306      -
+DEMO SCENE    41.6  33.6    24.0     16      -
+SCORE (GEOMETRIC MEAN OF FPS) 7.69
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   3.3  34.7   7.9   1.0  12.0  18.2
+SPECTRUM 2D    7.1  21.3   7.9   1.2  12.4  21.6
+SPECTRUM 3D    9.7  44.0   7.0   0.9  11.6  14.9
+MANDELBROT     4.41133.0  18.3   1.4  11.3   0.9
+CUBE          10.1 354.1   8.8   1.1  11.6   2.6
+VOXEL          3.3 220.1   7.8   1.1  11.5   4.2
+LAKE           9.7 291.2   9.8   1.4  11.6   3.1
+DEMO SCENE     1.7  13.7   7.7   0.9  12.2  32.8
+```
+
+### Messung 5: Mode X, erster Versuch (nach Ebenen sortierte Umrechnung)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  17.2  16.1    58.3     64      -
+SPECTRUM 2D   20.1  19.5    49.8     45      -
+SPECTRUM 3D   14.6  13.1    68.5     84      -
+MANDELBROT    0.78  0.60  1285.1    548   0.45
+CUBE          2.46  2.20   406.5    304   1.49
+VOXEL         3.80  2.96   263.3    341   0.60
+LAKE          3.10  3.05   322.5    315      -
+DEMO SCENE    27.8  22.7    35.9     35      -
+SCORE (GEOMETRIC MEAN OF FPS) 6.49
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   3.5  34.8  16.9   3.0  12.0  15.4
+SPECTRUM 2D    9.1  21.2  16.7   2.7  12.3  17.9
+SPECTRUM 3D    9.7  40.3  15.7   2.9  11.6  13.3
+MANDELBROT     3.21236.7  43.2   1.9  11.3   0.8
+CUBE          10.2 376.9  16.7   2.6  11.6   2.4
+VOXEL          3.5 240.5  16.8   2.4  11.5   3.7
+LAKE          10.1 289.2  20.4   2.6  11.6   3.0
+DEMO SCENE     2.4  13.5  16.7   3.2  12.1  23.8
+```
+
+### Messung 6: Mode X, zweiter Versuch (heute Option `/X`)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  19.0  17.6    52.7     52      -
+SPECTRUM 2D   22.7  21.9    44.0     25      -
+SPECTRUM 3D   15.4  13.9    64.8     82      -
+MANDELBROT    0.80  0.59  1256.9    559   0.40
+CUBE          2.57  2.28   389.6    318   1.32
+VOXEL         3.74  3.04   267.7    323   0.66
+LAKE          3.14  3.10   318.0    309      -
+DEMO SCENE    33.8  27.5    29.6     21      -
+SCORE (GEOMETRIC MEAN OF FPS) 6.94
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   3.5  35.1   8.1   5.9  12.0  16.5
+SPECTRUM 2D    8.3  21.5   8.6   5.5  12.4  19.4
+SPECTRUM 3D    9.7  42.0   7.5   5.6  11.5  14.1
+MANDELBROT     3.71236.6  11.6   4.9  11.3   0.8
+CUBE           9.6 365.2   9.6   5.5  11.6   2.5
+VOXEL          3.7 251.2   7.2   5.4  11.5   3.6
+LAKE           9.7 291.1  11.1   6.0  11.6   3.1
+DEMO SCENE     2.1  13.5   8.5   5.5  12.2  26.6
+```
+
+In Messung 5 und 6 steht in der Spalte FPS die Bildrate im Mode X, der auch beim Abspielen nicht
+wartet. Die Spalte 70HZ schätzt dort, was Modus 13h mit Warten schaffen würde.
+
+Die Grafiken in diesem Dokument erzeugt `python3 tools/bench_charts.py` aus diesen Zahlen.

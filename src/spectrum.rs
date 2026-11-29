@@ -41,6 +41,22 @@ impl Spectrum {
         Spectrum { p, len, bin_hz }
     }
 
+    /// Width of one bin.
+    ///
+    /// # Returns
+    /// Hz per bin.
+    pub fn bin_width(&self) -> f64 {
+        self.bin_hz
+    }
+
+    /// Number of bins.
+    ///
+    /// # Returns
+    /// The `len` given to [`Spectrum::new`].
+    pub fn bins(&self) -> usize {
+        self.len
+    }
+
     /// Power of one bin.
     ///
     /// # Arguments
