@@ -165,12 +165,34 @@ Rechner richtig verstanden haben:
 Kurz gesagt: Der Testrahmen sagt zuverlässig, *was* sich durch eine Änderung ändert, aber nicht,
 *wie teuer* es auf dem Pentium ist.
 
+### Ein Kostenmodell für den Pentium
+
+Den zweiten Haken lindert seit Runde 6 ein kleines Skript, `tools/p5cost.py`. Es liest ein
+callgrind-Profil, das mit `--dump-instr=yes` die Zahl der Ausführungen *jedes einzelnen Befehls*
+festhält, schlägt im übersetzten Programm nach, welcher Befehl an jeder Adresse steht, und
+gewichtet ihn mit seiner Dauer auf dem Pentium: `FDIV` 39 Takte, `IDIV` 46, Ganzzahl-`IMUL` 9,
+`FLDCW` 8, `FISTP` 6, alles andere 1. Paarung, Wartezeiten und Cache-Fehlgriffe kennt es nicht.
+Es ist also grob, zeigt aber, *wo* die langsamen Befehle stecken, und das pro Funktion.
+
+Wie grob, zeigte der Vergleich mit den echten Messungen (Messung 4):
+
+| Ansicht | Modell | Pentium 133 |
+|---|---|---|
+| Würfel | 336 ms | 374 ms |
+| Spektrum 3D | 87 ms | 62 ms |
+| Mandelbrot | 885 ms | 1157 ms |
+
+Beim Würfel liegt es erstaunlich nah. Beim 3D-Spektrum schätzt es zu hoch, vermutlich weil dort
+viele billige Befehle paarweise laufen. Beim Mandelbrot schätzt es zu niedrig, vermutlich wegen
+der Cache-Fehlgriffe beim Rechnen. Für die Frage „wohin geht die Zeit, und was ändert sich?“
+reicht das; das letzte Wort hat der Pentium.
+
 ---
 
 ## 3. Die Runden
 
-Jede Runde begann mit einem Benchmark auf dem Pentium und endete mit einer Änderung, die der
-nächste Benchmark überprüfte. Die vollständigen Tabellen stehen im [Anhang](#anhang-die-sechs-messungen).
+Jede Runde begann mit einem Benchmark auf dem Pentium (nur Runde 6 mit dem Kostenmodell) und
+endete mit einer Änderung, die der nächste Benchmark überprüfte. Die vollständigen Tabellen stehen im [Anhang](#anhang-die-sechs-messungen).
 
 ![Wohin die Zeit eines Bildes ging](img/bench-ms.png)
 
@@ -395,13 +417,98 @@ lohnen. Ob er sich lohnt, hängt hier an einer schnellen PCI-Karte (dem ET6000),
 macht, und an einem Cache, der beim Schreiben nicht lädt. Ohne die Aufschlüsselung hätten wir
 nur gesehen, *dass* es langsamer wurde. Mit ihr war in Minuten klar, *warum*.
 
+### Runde 6: Der Würfel und der Quake-Trick
+
+**Die Frage.** Würde der „Fast inverse square root“ aus Quake III beim Drehen des Würfels helfen?
+Nein: Das Drehen braucht keine Wurzel, und die einzige Wurzel normiert die Normale einer
+sichtbaren Seite für das Licht, höchstens dreimal pro Bild. Aber wo bleiben dann die rund 350 ms,
+die ein Bild des Würfels kostet? Meine Vermutung war das Füllen der Seiten mit zwei Divisionen
+pro Pixel, und dagegen gibt es einen Trick aus Quake 1.
+
+**Messung.** Diese Runde begann ausnahmsweise nicht auf dem Pentium, sondern mit dem
+Kostenmodell (siehe oben). Für den Würfel ergab es 336 ms pro Bild, aufgeteilt so:
+
+| Teil | Anteil | warum teuer |
+|---|---|---|
+| Mandelbrot-Bild auf seine Seite kopieren (`mb_blit`) | 29 % | pro Pixel 24 Ganzzahl-Multiplikationen und 12 `FLDCW` |
+| Seiten füllen (`tri`) | 20 % | zwei `FDIV` pro Pixel, dazu Umwandlungen |
+| 3D-Spektrum auf seiner Seite (`draw_spec3`) | 18 % | rund 15.000 Linienstücke mit je zwei `IDIV` und mehreren Umwandlungen |
+| Mandelbrot rechnen (`mb_work`) | 16 % | der feste Rechenanteil pro Bild, gewollt |
+
+Der berühmte Trick hätte also höchstens ein Fünftel gebracht. Teurer war das Kopieren des
+Mandelbrot-Bilds, an das niemand gedacht hatte: 128 × 128 Pixel, jeder bilinear aus vier
+Nachbarn gemischt, mit drei Aufrufen von `mix` zu je sechs Multiplikationen. Eine
+Ganzzahl-Multiplikation kostet auf dem Pentium 9 Takte und lässt sich nicht paaren.
+
+**Änderungen.** Drei Stellen, dazu zwei Hilfsmittel, die überall helfen:
+
+- **Runden ohne `FLDCW`** (`math::round_i32`): Addiert man 1,5 · 2^52 zu einer Gleitkommazahl,
+  landet ihr gerundeter ganzzahliger Teil in den unteren Bits; die liest man einfach als ganze
+  Zahl. Das kostet eine Addition und einen Speicherzugriff statt zweier Umschaltungen des
+  Rundungsmodus, ein Klassiker aus den Spielen der 90er. Der Testrahmen prüft ihn auf der x87-FPU.
+- **Farben gepackt mischen** (`gfx::mix`, `dim`, `bilinear`): Rot und Blau stehen in einem
+  32-Bit-Wert 16 Bit auseinander. Multipliziert man beide gleichzeitig mit einem Gewicht bis
+  256, laufen die Produkte nicht ineinander. `mix` braucht so 4 statt 6 Multiplikationen und
+  `dim` 2 statt 3, mit bitgenau denselben Ergebnissen. `bilinear` mischt vier Farben mit vier
+  Gewichten in 9 statt 18 Multiplikationen; das Ergebnis weicht durch die Rundung um höchstens
+  zwei Stufen ab.
+- **Seiten füllen wie Quake 1** (`fill_face`, `fill_span`): Jede Seite wird Zeile für Zeile
+  gefüllt. u/z, v/z und 1/z laufen linear mit, geteilt wird nur alle 16 Pixel, dazwischen laufen
+  u und v in Festkomma. Die Division für die nächsten 16 Pixel steht im Code *vor* der Schleife,
+  die die aktuellen zeichnet. Im übersetzten Programm sieht man, dass das klappt: Nach dem
+  `fdiv` folgt eine Schleife ganz ohne FPU-Befehle, der Pentium rechnet die Division also
+  nebenher. Die Helligkeit kommt aus Tabellen statt aus Multiplikationen. Bei Seiten, die fast
+  parallel zur Blickrichtung stehen, war der Fehler auf 16 Pixeln zuerst deutlich (über
+  20 Texel); seitdem werden dort die Abschnitte kürzer (`span_shift`).
+- **Mandelbrot kopieren in Festkomma** (`mb_blit`): Die Position im Puffer rückt von Pixel zu
+  Pixel um denselben Betrag weiter, also läuft sie in 16.16-Festkomma. Keine Umwandlung pro
+  Pixel mehr, `bilinear` statt dreimal `mix`, und sind alle vier Nachbarn gleich (im Inneren der
+  Menge), entfällt das Mischen ganz.
+- **3D-Spektrum in Festkomma** (`horizon_row`, `horizon_seg`, nur DOS): Jeder Punkt wird einmal
+  mit `round_i32` umgewandelt, die Bänder werden weitergezählt, und die Schrittweite eines
+  Linienstücks kommt aus einer Tabelle der Kehrwerte statt aus zwei Divisionen.
+
+**Prüfungen.** Ein neuer Test vergleicht die Quake-Füllung mit dem alten, exakten Verfahren:
+90 Stellungen und Größen, 4,3 Millionen Pixel. Abgedeckt werden genau dieselben Pixel, und nur
+85 zeigen einen Texel, der weiter als einen Pixel danebenliegt. Die Referenzbilder der
+Framebuffer-Edition änderten sich nur beim Würfel (1,9 % der Pixel, fast alle in den feinen
+Streifen des Spektrums) und beim Mandelbrot (höchstens 3 von 255 Stufen). Alle anderen blieben
+bitgenau gleich, auch die vielen Stellen, die `mix` und `dim` benutzen.
+
+**Ergebnis im Modell:**
+
+| Ansicht | vorher | nachher |
+|---|---|---|
+| Würfel | 336 ms | 161 ms |
+| Mandelbrot | 885 ms | 699 ms |
+| Spektrum 3D | 87 ms | 49 ms |
+
+Beim Würfel fiel das Füllen von 9,1 auf 0,9 Millionen Takte pro Bild, das Kopieren des
+Mandelbrot-Bilds von 12,8 auf 2,9 und das 3D-Spektrum von 8,1 auf 2,9. Größter Posten ist jetzt
+das gewollte Rechnen am Mandelbrot mit gut einem Drittel. Die Messung auf dem Pentium steht noch
+aus. `BENCH.TXT` teilt die Zeit des Würfels dafür jetzt in drei Teile auf (die Zeile
+`CUBE DRAW` unter den Details): die Texturen der Seiten, die Mandelbrot-Seite (Rechnen und
+Kopieren) und das Füllen.
+
+**Erkenntnis.** Auch der zweite berühmte Trick hätte allein wenig gebracht. Die Zeit steckte zu
+großen Teilen an einer unscheinbaren Stelle, dem Kopieren eines kleinen Bildes, und zwar wegen
+eines Befehls, den man auf heutigen Rechnern für billig hält: der Multiplikation ganzer Zahlen.
+Und die Annahme aus Abschnitt 6, die langsamen Ansichten seien durch ihre eigentliche Rechnung
+begrenzt, stimmte für den Würfel nicht: Gerechnet hat er nur ein Sechstel der Zeit.
+
 ---
 
 ## 4. Was wir über den Pentium gelernt haben
 
 - **Der Übergang von Gleitkomma zu ganzen Zahlen ist teuer,** nicht das Gleitkomma selbst. Rusts
-  `as` braucht auf der x87-FPU zwei Umschaltungen des Rundungsmodus mit dem langsamen `FLDCW`. Festkomma in den inneren Schleifen hat dreimal geholfen: bei den Linien, beim
-  3D-Spektrum und beim Mischer.
+  `as` braucht auf der x87-FPU zwei Umschaltungen des Rundungsmodus mit dem langsamen `FLDCW`. Festkomma in den inneren Schleifen hat immer wieder geholfen: bei den Linien, beim
+  3D-Spektrum, beim Mischer und in Runde 6 beim Würfel und beim Mandelbrot-Bild. Wo eine
+  Umwandlung bleiben muss, rundet `round_i32` ohne Umschalten.
+- **Ganze Zahlen zu multiplizieren kostet 9 Takte,** eine Division 46, und keine von beiden lässt
+  sich paaren. Gleitkomma-Multiplikationen sind auf dem Pentium schneller. Tabellen und gepackte
+  Rechnungen (zwei Farbkanäle in einer Multiplikation) haben in Runde 6 viel gebracht.
+- **Die FPU rechnet nebenher.** Eine `FDIV` dauert 39 Takte, aber die Ganzzahl-Einheiten
+  arbeiten währenddessen weiter. Quake 1 hat das ausgenutzt, der Würfel tut es jetzt auch.
 - **Der Daten-Cache lädt beim Schreiben nicht.** Verstreute Schreibzugriffe sind deutlich
   teurer als fortlaufende. Verstreut lesen ist dagegen in Ordnung.
 - **8 KB Daten-Cache sind wenig.** Ein Bild in RGBA hat 256 KB, die FFT über 4096 Werte arbeitet
@@ -453,8 +560,11 @@ Die folgenden Ideen sind geschätzt, nicht gemessen:
   schlagen.
 - **Das Oszilloskop selbst:** Es zeichnet viele Linien mit Leuchteffekt. Weniger Punkte in der
   XY-Figur oder dünnere Linien unter DOS würden helfen.
-- **Die langsamen Ansichten** (Mandelbrot, Würfel, Voxel, See) sind durch ihre eigentliche
-  Rechnung begrenzt. Dort helfen nur weniger Auflösung oder weniger Details.
+- **Die langsamen Ansichten** (Mandelbrot, Voxel, See): Beim Würfel stimmte die Annahme nicht,
+  sie seien durch ihre eigentliche Rechnung begrenzt (siehe Runde 6). Voxel und See wären mit
+  dem Kostenmodell als Nächstes zu untersuchen. Beim Würfel ist der feste Rechenanteil für das
+  Mandelbrot-Bild (300.000 Iterationen pro Bild) jetzt der größte Posten; weniger davon hieße
+  mehr Bilder pro Sekunde, aber ein langsamer wechselndes Bild auf dieser Seite.
 
 ---
 

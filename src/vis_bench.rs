@@ -21,6 +21,9 @@ pub(crate) const BENCH_N: usize = 8;
 const SC_VIEW: [u32; BENCH_N] = [
     V_OSC, V_SPEC, V_SPEC, V_MANDEL, V_CUBE, V_VOXEL, V_LAKE, V_DEMO,
 ];
+/// Index of the cube scene (DOS splits its time into parts).
+#[cfg_attr(not(any(dos, test)), allow(dead_code))]
+pub(crate) const SC_CUBE: usize = 4;
 /// Spectrum in 3D for each scene.
 const SC_3D: [bool; BENCH_N] = [false, false, true, false, false, false, false, false];
 /// Names, 12 characters each (the core-language subset copies no arrays of arrays).
@@ -409,6 +412,7 @@ mod tests {
         let v = unsafe { &mut *(&raw mut V) };
         v.playing = true;
         v.view = V_LAKE;
+        assert_eq!(SC_VIEW[SC_CUBE], V_CUBE);
         v.bench_start(2.0);
         assert_eq!(v.bench_view(), V_OSC);
         // scene i: first frame 100 ms, then frames of (i + 1) * 10 ms

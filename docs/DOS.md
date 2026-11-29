@@ -393,7 +393,9 @@ VGA-Speicher. Der Interrupt zählt die Takte, die er mit dem Mischen verbringt. 
 und der Abspielzeit über den ganzen Benchmark ergibt sich die Taktfrequenz, damit lassen sich
 die Takte in Millisekunden umrechnen. Außerdem rechnet das Programm aus, wie viele Bilder pro
 Sekunde beim normalen Abspielen herauskämen: Dort wartet jedes Bild auf den nächsten
-Strahlrücklauf, die Bilddauer wird also auf ganze 1/70 s aufgerundet. Diese zweite Tabelle
+Strahlrücklauf, die Bilddauer wird also auf ganze 1/70 s aufgerundet. Beim Würfel teilt eine
+Zeile `CUBE DRAW` die Zeit des Renderers weiter auf: die Texturen der Seiten, die Mandelbrot-Seite
+(Rechnen und Kopieren) und das Füllen der Seiten auf dem Bildschirm. Diese zweite Tabelle
 steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
 `cputype=pentium_slow`; der Benchmark-Lauf in der CI stellt das ein.
 

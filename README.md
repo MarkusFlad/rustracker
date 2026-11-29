@@ -306,7 +306,8 @@ Befehl `RDTSC`). Sie teilt jedes Bild in Takten auf: Audiodaten und FFT (**IN**)
 Rust-Renderer (**DRAW**), Palette und Umrechnung (**PAL**), Kopieren in den VGA-Speicher
 (**VGA**), dazu der Anteil des Sound-Interrupts (**SND%**) und die Bildrate, die mit Warten auf
 den Strahlrücklauf herauskäme (**70HZ**, so läuft das normale Abspielen in Modus 13h; mit dem
-Mode X, Option `/X`, wartet das Programm nicht). Die Taktfrequenz misst das
+Mode X, Option `/X`, wartet das Programm nicht). Die Zeile **CUBE DRAW** teilt die Zeit des
+Würfels in Texturen, Mandelbrot-Seite und Füllen auf. Die Taktfrequenz misst das
 Programm selbst über die Abspielzeit des Sound Blasters. Diese Tabelle steht in den Meldungen
 nach dem Beenden und in `BENCH.TXT`, nicht auf dem Bildschirm.
 
@@ -320,7 +321,10 @@ Wie die Messungen auf dem Pentium 133 die DOS-Edition Schritt für Schritt etwa 
 gemacht haben, mit allen Zahlen, Irrtümern und Erkenntnissen, erzählt [docs/PENTIUM.md](docs/PENTIUM.md). Kurz:
 Ton mit 22 kHz, eine kleinere FFT, ein Mischer in Festkomma, und Knopfleiste und Seitenleiste
 werden nur noch neu gezeichnet, wenn sich ihr Inhalt ändert (in allen Editionen; der Test
-`cached_frames_match_full_redraws` prüft, dass jedes Bild dabei genau gleich bleibt).
+`cached_frames_match_full_redraws` prüft, dass jedes Bild dabei genau gleich bleibt). Beim
+Würfel kamen das Füllen der Seiten nach Art von Quake 1, ein schnelleres Kopieren des
+Mandelbrot-Bilds und ein 3D-Spektrum ganz in Festkomma dazu; `tools/p5cost.py` schätzt dafür aus
+einem callgrind-Profil die Takte auf dem Pentium.
 
 Die Abläufe und die Tabelle stehen in `src/vis_bench.rs` und sind für alle Editionen dieselben:
 In der Framebuffer- und der DOS-Edition schaltet Rust die Szenen selbst um, die klassische
@@ -438,7 +442,7 @@ Das JavaScript (`www-fb/index.html` und die mit der klassischen Edition geteilte
 | `src/vis_osc.rs` | Oszilloskop: Master L/R, XY, Kanäle |
 | `src/vis_mandel.rs` | Musik-Regie, Mandelbrot (Job-Protokoll für die Worker oder eigener Pfad, Reprojektion) |
 | `src/vis_spec.rs` | Spektrum 2D mit Spektrogramm und 3D-Verlauf mit Floating Horizon |
-| `src/vis_cube.rs` | Würfel mit sechs Live-Flächen, perspektivisch korrekte Texturen |
+| `src/vis_cube.rs` | Würfel mit sechs Live-Flächen, perspektivisch korrekte Texturen wie in Quake 1 |
 | `src/vis_voxel.rs` | Voxel-Landschaft aus dem Mandelbrot-Zoom mit Kameraflug |
 | `src/vis_demo.rs` | Demoszene: Copper-Bars, Plasma, Rotozoomer, C64-Rasterzeilen, Logo, Sinus-Scroller |
 | `src/vis_lake.rs` | See aus Voxeln: Wellengleichung, angeregt von Bass und Takt |

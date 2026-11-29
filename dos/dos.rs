@@ -16,8 +16,9 @@
 
 use crate::api::*;
 use crate::gfx::TextBuf;
+use crate::math::round_i32;
 use crate::vis::ACT_BENCH;
-use crate::vis_bench::{BENCH_N, SC_NAMES};
+use crate::vis_bench::{BENCH_N, SC_CUBE, SC_NAMES};
 
 extern "C" {
     fn inb(port: u32) -> u32;
@@ -135,7 +136,11 @@ const BD_SND: usize = 4; // in the sound interrupt during the frame
 const BD_ALL: usize = 5; // the whole frame
 const BD_QMS: usize = 6; // ms the frame would take when waiting for the retrace
 const BD_FR: usize = 7; // frames
-const BD_K: usize = 8;
+const BD_CUBE: usize = 8; // cube only: textures, Mandelbrot face, filling (3 slots)
+const BD_K: usize = 11;
+/// Cycles of the cube's parts in the current frame (textures, Mandelbrot face, filling),
+/// added by the renderer (vis_cube.rs) and collected with the benchmark details.
+pub(crate) static mut CUBE_T: [f64; 3] = [0.0; 3];
 static mut BD: [f64; BENCH_N * BD_K] = [0.0; BENCH_N * BD_K];
 static mut BD_STATE: u32 = 0; // benchmark state seen last
 static mut BD_C0: f64 = 0.0; // cycles and playback time at the start, for the clock rate
@@ -496,7 +501,7 @@ unsafe fn main_loop() -> bool {
 }
 
 /// CPU clock cycles since reset, or 0 without a time stamp counter.
-unsafe fn tsc() -> f64 {
+pub(crate) unsafe fn tsc() -> f64 {
     if HAS_TSC {
         rt_tsc()
     } else {
@@ -538,11 +543,18 @@ unsafe fn bench_detail(
         BD_READY = true;
     }
     BD_STATE = st;
+    let cube: [f64; 3] = [CUBE_T[0], CUBE_T[1], CUBE_T[2]];
+    CUBE_T = [0.0; 3];
     let scene = vis_bench_measuring();
     if scene < 0 || !HAS_TSC {
         return;
     }
     let b = scene as usize * BD_K;
+    let mut i = 0;
+    while i < 3 {
+        BD[b + BD_CUBE + i] += cube[i];
+        i += 1;
+    }
     BD[b + BD_IN] += t_in;
     BD[b + BD_DRAW] += t_draw;
     BD[b + BD_PAL] += t_pal;
@@ -597,10 +609,25 @@ unsafe fn log_details() {
         log_text(&t);
         s += 1;
     }
+    // the cube's DRAW in its parts
+    let b = SC_CUBE * BD_K;
+    let fr = BD[b + BD_FR];
+    if fr > 0.0 && BD[b + BD_CUBE + 2] > 0.0 {
+        t.clear();
+        t.s(b"CUBE DRAW: FACES");
+        field(&mut t, BD[b + BD_CUBE] / fr / k);
+        t.s(b"  MANDELBROT");
+        field(&mut t, BD[b + BD_CUBE + 1] / fr / k);
+        t.s(b"  FILL");
+        field(&mut t, BD[b + BD_CUBE + 2] / fr / k);
+        log_text(&t);
+    }
     log(b"IN: audio data and FFT, DRAW: Rust renderer, PAL: palette and\r\n");
     log(b"conversion, VGA: copy to video memory (interrupts included in all four),\r\n");
     log(b"SND%: time in the sound interrupt, 70HZ: frames per second when waiting\r\n");
     log(b"for the vertical retrace as in normal play (mode X with /X does not wait).\r\n");
+    log(b"CUBE DRAW: the cube's DRAW split into the face textures, the Mandelbrot\r\n");
+    log(b"face (computing and copying) and filling the cube on the screen.\r\n");
 }
 
 /// Appends `v` with one decimal, right-aligned in 6 characters.
@@ -1634,6 +1661,9 @@ pub extern "C" fn rust_selftest(m: *const u8, len: u32, secs: u32, view: u32, ou
     let fps = if view >= 16 { view / 16 } else { 70 };
     let view = view % 16;
     unsafe {
+        if check {
+            check_rounding();
+        }
         BASE = 0;
         HAS_TSC = rt_has_tsc() != 0;
         LOG_P = (&raw const SELFTEST_LOG) as u32;
@@ -1827,6 +1857,24 @@ unsafe fn mixer_check(m: *const u8, len: u32, secs: u32) -> u32 {
 }
 static mut CHECK: [u8; 64000] = [0; 64000];
 static mut MISMATCH: u32 = 0;
+
+/// Checks [`round_i32`] on the x87 FPU (the native tests run it on SSE): every miss counts
+/// as a mismatch.
+unsafe fn check_rounding() {
+    let mut x = -70_000.3;
+    while x < 70_000.0 {
+        // no ties here (x is never a whole number plus one half)
+        let r = (x + 0.5) as i32;
+        let want = if (r as f64) > x + 0.5 { r - 1 } else { r };
+        if round_i32(x) != want {
+            MISMATCH += 1;
+        }
+        x += 17.25;
+    }
+    if round_i32(2.5) != 2 || round_i32(-2.5) != -2 || round_i32(1e9 + 0.7) != 1_000_000_001 {
+        MISMATCH += 1;
+    }
+}
 
 /// The messages of the last self-test (dos/selftest.asm prints them).
 ///

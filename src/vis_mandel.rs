@@ -224,6 +224,11 @@ impl Vis {
     }
 
     /// Show the newest finished buffer, mapped into the current (rotated, zoomed) view.
+    ///
+    /// The buffer position moves by the same amount from pixel to pixel, so it is stepped
+    /// in 16.16 fixed point: the integer part picks the four neighbours, the next 8 bits
+    /// are the bilinear weights. No conversion from floating point per pixel (two FLDCW
+    /// each on the Pentium) and one packed blend instead of three mixes.
     pub(crate) fn mb_blit(&self, s: &Surface, rot: f64, flash: f64) {
         if !self.f_valid {
             return;
@@ -241,41 +246,65 @@ impl Vis {
         let by = co * sc / self.f_step;
         let shift = (self.d_shift_shown as i64 % PAL_LEN as i64) as u32;
         let fl = (clampf(flash, 0.0, 0.6) * 256.0) as u32;
+        // the flash: mix(c, WHITE, fl) with WHITE's share added once
+        let keep = 256 - fl;
+        let white_rb = (WHITE & 0x00ff_00ff) * fl;
+        let white_g = (WHITE & 0x0000_ff00) * fl;
         let hw = s.w as f64 / 2.0 - 0.5;
         let hh = s.h as f64 / 2.0 - 0.5;
+        let (sx, sy) = (round_i32(ax * 65536.0), round_i32(bx * 65536.0));
+        let (fw, fh) = (self.f_w, self.f_h);
+        let buf = (&raw const self.mb) as usize + front * 4;
         let mut y = 0;
         while y < s.h {
             let dy = y as f64 - hh;
-            let mut fx = fx0 + ax * (0.0 - hw) + ay * dy + 0.5;
-            let mut fy = fy0 + bx * (0.0 - hw) + by * dy + 0.5;
-            let mut x = 0;
-            while x < s.w {
-                let mut c = self.mb_bilinear(front, fx - 0.5, fy - 0.5, shift);
+            // buffer position of the pixel centre, minus half a pixel: the top left neighbour
+            let mut fx = round_i32((fx0 + ax * (0.0 - hw) + ay * dy) * 65536.0);
+            let mut fy = round_i32((fy0 + bx * (0.0 - hw) + by * dy) * 65536.0);
+            let mut q = s.p as usize + (y * s.stride) as usize * 4;
+            let end = q + s.w as usize * 4;
+            while q < end {
+                let (ix, iy) = (fx >> 16, fy >> 16);
+                let tx = ((fx >> 8) as u32) & 255;
+                let ty = ((fy >> 8) as u32) & 255;
+                let (c00, c10, c01, c11) = if ix >= 0 && iy >= 0 && ix < fw - 1 && iy < fh - 1 {
+                    let p = buf + ((iy * fw + ix) as usize) * 4;
+                    let row = fw as usize * 4;
+                    unsafe {
+                        (
+                            self.mb_pal(*(p as *const u32), shift),
+                            self.mb_pal(*((p + 4) as *const u32), shift),
+                            self.mb_pal(*((p + row) as *const u32), shift),
+                            self.mb_pal(*((p + row + 4) as *const u32), shift),
+                        )
+                    }
+                } else {
+                    (
+                        self.mb_color(front, ix, iy, shift),
+                        self.mb_color(front, ix + 1, iy, shift),
+                        self.mb_color(front, ix, iy + 1, shift),
+                        self.mb_color(front, ix + 1, iy + 1, shift),
+                    )
+                };
+                let mut c = if c00 == c10 && c00 == c01 && c00 == c11 {
+                    c00 // inside the set, or one colour band
+                } else {
+                    bilinear(c00, c10, c01, c11, tx, ty)
+                };
                 if fl > 0 {
-                    c = mix(c, WHITE, fl);
+                    c = 0xff00_0000
+                        | ((((c & 0x00ff_00ff) * keep + white_rb) >> 8) & 0x00ff_00ff)
+                        | ((((c & 0x0000_ff00) * keep + white_g) >> 8) & 0x0000_ff00);
                 }
-                s.set(x, y, c);
-                fx += ax;
-                fy += bx;
-                x += 1;
+                unsafe {
+                    *(q as *mut u32) = c;
+                }
+                fx += sx;
+                fy += sy;
+                q += 4;
             }
             y += 1;
         }
-    }
-
-    /// Colour at buffer position (u, v): blend of the four neighbouring buffer pixels.
-    #[inline(always)]
-    fn mb_bilinear(&self, front: usize, u: f64, v: f64, shift: u32) -> u32 {
-        let i0 = floor(u);
-        let j0 = floor(v);
-        let tx = ((u - i0) * 256.0) as u32;
-        let ty = ((v - j0) * 256.0) as u32;
-        let (ix, iy) = (i0 as i32, j0 as i32);
-        let c00 = self.mb_color(front, ix, iy, shift);
-        let c10 = self.mb_color(front, ix + 1, iy, shift);
-        let c01 = self.mb_color(front, ix, iy + 1, shift);
-        let c11 = self.mb_color(front, ix + 1, iy + 1, shift);
-        mix(mix(c00, c10, tx), mix(c01, c11, tx), ty)
     }
 
     // ---- job protocol for the Web Workers running the SIMD kernel
@@ -363,7 +392,13 @@ impl Vis {
         if x < 0 || y < 0 || x >= self.f_w || y >= self.f_h {
             return BLACK;
         }
-        let v = self.mb[front + (y * self.f_w + x) as usize];
+        self.mb_pal(self.mb[front + (y * self.f_w + x) as usize], shift)
+    }
+
+    /// Colour of buffer value `v` (`0xffff_ffff` = inside the set) with the palette rotated
+    /// by `shift`.
+    #[inline(always)]
+    fn mb_pal(&self, v: u32, shift: u32) -> u32 {
         if v == 0xffff_ffff {
             BLACK
         } else {

@@ -60,12 +60,41 @@ pub fn blue(c: u32) -> u32 {
 /// # Returns
 /// `a` for t = 0, `b` for t = 256, opaque.
 pub fn mix(a: u32, b: u32, t: u32) -> u32 {
+    // red and blue side by side in one multiplication, green in another (each channel
+    // times at most 256 stays below 2^16, so the products do not run into each other)
     let u = 256 - t;
-    rgb(
-        (red(a) * u + red(b) * t) >> 8,
-        (green(a) * u + green(b) * t) >> 8,
-        (blue(a) * u + blue(b) * t) >> 8,
-    )
+    let rb = ((a & RB) * u + (b & RB) * t) >> 8;
+    let g = ((a & G) * u + (b & G) * t) >> 8;
+    0xff00_0000 | (rb & RB) | (g & G)
+}
+/// Red and blue bytes of a colour.
+const RB: u32 = 0x00ff_00ff;
+/// Green byte of a colour.
+const G: u32 = 0x0000_ff00;
+/// Blend of four colours with bilinear weights (`tx`, `ty` in 0..=255, 256ths): the
+/// colour between them at that position.
+///
+/// The same as mixing the two pairs along x and then the results along y, up to rounding,
+/// but with 9 multiplications instead of 18 (each takes 9 cycles on the Pentium).
+///
+/// # Arguments
+/// * `c00` - top left
+/// * `c10` - top right
+/// * `c01` - bottom left
+/// * `c11` - bottom right
+/// * `tx` - position between left (0) and right (256)
+/// * `ty` - position between top (0) and bottom (256)
+///
+/// # Returns
+/// The blended colour, opaque.
+pub fn bilinear(c00: u32, c10: u32, c01: u32, c11: u32, tx: u32, ty: u32) -> u32 {
+    let w11 = (tx * ty + 128) >> 8;
+    let w10 = tx - w11;
+    let w01 = ty - w11;
+    let w00 = 256 + w11 - tx - ty;
+    let rb = ((c00 & RB) * w00 + (c10 & RB) * w10 + (c01 & RB) * w01 + (c11 & RB) * w11) >> 8;
+    let g = ((c00 & G) * w00 + (c10 & G) * w10 + (c01 & G) * w01 + (c11 & G) * w11) >> 8;
+    0xff00_0000 | (rb & RB) | (g & G)
 }
 /// Scales a colour's brightness.
 ///
@@ -76,7 +105,7 @@ pub fn mix(a: u32, b: u32, t: u32) -> u32 {
 /// # Returns
 /// The darkened colour, opaque.
 pub fn dim(c: u32, k: u32) -> u32 {
-    rgb((red(c) * k) >> 8, (green(c) * k) >> 8, (blue(c) * k) >> 8)
+    0xff00_0000 | ((((c & RB) * k) >> 8) & RB) | ((((c & G) * k) >> 8) & G)
 }
 /// Additive blend of two colours, saturating at white (for glow effects).
 ///
@@ -716,4 +745,56 @@ fn fix16(v: f32) -> i32 {
         v
     };
     (c * 65536.0) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Per-channel reference of `mix`, as it was written before the packed version.
+    fn mix_ref(a: u32, b: u32, t: u32) -> u32 {
+        let u = 256 - t;
+        rgb(
+            (red(a) * u + red(b) * t) >> 8,
+            (green(a) * u + green(b) * t) >> 8,
+            (blue(a) * u + blue(b) * t) >> 8,
+        )
+    }
+
+    /// The packed `mix` and `dim` give exactly the per-channel results, and `bilinear` is
+    /// within one step per channel of mixing along x and then along y.
+    #[test]
+    fn packed_colour_maths_is_exact() {
+        let mut x = 0x1234_5678u32;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let mut worst = 0;
+        for i in 0..200_000 {
+            let (a, b, c, d) = (next(), next(), next(), next());
+            let t = if i < 512 {
+                (i % 257) as u32
+            } else {
+                next() % 257
+            };
+            assert_eq!(mix(a, b, t), mix_ref(a, b, t));
+            assert_eq!(
+                dim(a, t),
+                rgb((red(a) * t) >> 8, (green(a) * t) >> 8, (blue(a) * t) >> 8)
+            );
+            let (tx, ty) = (next() % 256, t.min(255));
+            let e = bilinear(a, b, c, d, tx, ty);
+            let r = mix_ref(mix_ref(a, b, tx), mix_ref(c, d, tx), ty);
+            for f in [red, green, blue] {
+                worst = worst.max((f(e) as i32 - f(r) as i32).abs());
+            }
+            assert_eq!(e >> 24, 255);
+        }
+        assert!(worst <= 2, "bilinear differs by {worst}");
+        assert_eq!(bilinear(WHITE, WHITE, WHITE, WHITE, 255, 255), WHITE);
+        assert_eq!(bilinear(1, WHITE, 2, 3, 0, 0), rgb(1, 0, 0));
+    }
 }

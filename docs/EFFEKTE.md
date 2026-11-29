@@ -112,7 +112,10 @@ Weil ein neues Bild länger dauern kann als ein Bildwechsel, zeigt die Ansicht i
 fertige Bild, aber **umprojiziert** auf den aktuellen Ausschnitt (`mb_blit`): gedreht, gezoomt und
 bilinear abgetastet. Das Bild ist rundherum etwas größer berechnet (Faktor 1,3), damit beim Drehen
 keine Ecken fehlen. So bleibt die Bewegung flüssig, auch wenn nur alle paar Bilder ein neues
-Fraktal fertig wird. Außerdem passt der Renderer die **Auflösung** an (`mb_finish`): Braucht ein
+Fraktal fertig wird. Weil die Position im Puffer von Pixel zu Pixel um denselben Betrag
+weiterrückt, läuft sie in 16.16-Festkomma: Der ganzzahlige Teil wählt die vier Nachbarn, die
+nächsten 8 Bit sind die Gewichte, und die vier Farben werden in einem Schritt gemischt
+(`bilinear` in `src/gfx.rs`, Rot und Blau gemeinsam in einer Multiplikation). Außerdem passt der Renderer die **Auflösung** an (`mb_finish`): Braucht ein
 Bild mehr als etwa acht Bildwechsel, rechnet er das nächste gröber; geht es in drei, wieder
 feiner. Oben rechts steht die aktuelle Stufe (`1/3.8` heißt: ein Rechenpunkt auf 3,8 × 3,8 Pixel).
 
@@ -140,13 +143,29 @@ das sich dreht. Den Rest erledigt der Browser auf der GPU.
    weg (`visible`). Bei einem Würfel reicht das, damit
    sich nichts falsch überdeckt.
 4. **Licht:** Jede sichtbare Seite wird nach dem Winkel zwischen ihrer Normalen und einer festen
-   Lichtrichtung heller oder dunkler (`shade`).
-5. **Texturieren:** Jede Seite sind zwei Dreiecke. Für jeden Pixel eines Dreiecks bestimmt
-   `texel`, welcher Punkt der Textur dorthin gehört, **perspektivisch korrekt**: Interpoliert man
-   die Texturkoordinaten einfach linear über das Dreieck, verbiegen sich gerade Linien, sobald die
-   Seite schräg steht (so sahen die Texturen der PlayStation 1 aus). Richtig ist, u/z, v/z und 1/z
-   linear zu interpolieren und pro Pixel zu teilen. Genau das tut `texel` mit den gespeicherten
-   Kehrwerten der Tiefe.
+   Lichtrichtung heller oder dunkler (`shade`). Dafür wird die Normale einmal pro Seite und Bild
+   auf die Länge 1 gebracht, mit einer Quadratwurzel. Der berühmte Trick aus Quake III für den
+   schnellen Kehrwert der Wurzel würde hier nichts bringen: Es sind höchstens drei Wurzeln pro
+   Bild.
+5. **Texturieren, wie Quake 1 seine Wände zeichnet** (`fill_face`): Jede Seite wird Zeile für
+   Zeile gefüllt, mit genau den Pixeln, deren Mitte in ihr liegt. Welcher Punkt der Textur in
+   einen Pixel gehört, muss **perspektivisch korrekt** sein: Interpoliert man die
+   Texturkoordinaten einfach linear, verbiegen sich gerade Linien, sobald die Seite schräg steht
+   (so sahen die Texturen der PlayStation 1 aus). Linear auf dem Bildschirm sind u/z, v/z und
+   1/z; erst die Division ergibt u und v. Pro Pixel zu teilen ist exakt, aber teuer: Eine
+   Division kostet auf dem Pentium 39 Takte. Quake 1 teilte deshalb nur alle 16 Pixel und
+   interpolierte dazwischen linear. Der Fehler dabei ist winzig, weil sich 1/z auf 16 Pixeln
+   kaum ändert. Genauso macht es `fill_span`: u und v laufen zwischen den exakten Punkten in
+   16.16-Festkomma, und die innere Schleife besteht nur aus ganzen Zahlen. Die Division für die
+   nächsten 16 Pixel beginnt, *bevor* die Schleife die aktuellen zeichnet. Auf dem Pentium
+   rechnet die FPU sie dann nebenher, während die Ganzzahl-Einheiten zeichnen. Steht eine Seite
+   fast parallel zur Blickrichtung, ändert sich 1/z schnell; dann wählt `span_shift` kürzere
+   Abschnitte (8, 4, 2 oder 1 Pixel), sodass die Textur höchstens etwa einen halben Pixel
+   danebenliegt. Die Helligkeit kommt aus drei Tabellen mit 256 Einträgen statt aus
+   Multiplikationen. Ein Test vergleicht das Ergebnis mit dem früheren, exakten Verfahren (zwei
+   Dreiecke, eine Division pro Pixel): Bei 90 Stellungen und 4,3 Millionen Pixeln deckt die neue
+   Füllung genau dieselben Pixel ab, und nur 85 zeigen einen Texel, der mehr als einen Pixel
+   danebenliegt.
 6. **Kanten:** Die Kanten leuchten leicht, damit der Würfel vor dem dunklen Hintergrund steht.
 
 ---

@@ -210,6 +210,23 @@ pub fn floor(x: f64) -> f64 {
 pub fn fract(x: f64) -> f64 {
     x - floor(x)
 }
+/// Rounds to the nearest integer (ties to even) without changing the FPU's rounding mode.
+///
+/// A plain `as i32` truncates, and on the Pentium's x87 FPU that means loading a new
+/// control word before the conversion and the old one after it (FLDCW, 8 cycles each).
+/// Adding 1.5 · 2^52 instead moves the integer into the low bits of the double, which are
+/// then read as an integer: the classic trick of 1990s game code.
+///
+/// # Arguments
+/// * `x` - value, `|x| < 2^31`
+///
+/// # Returns
+/// The integer nearest to `x`.
+#[inline(always)]
+pub fn round_i32(x: f64) -> i32 {
+    let t = x + 6_755_399_441_055_744.0;
+    unsafe { *((&raw const t) as *const i32) }
+}
 
 /// Sine, accurate to about 1e-15 (range reduction + Taylor series to x^17).
 ///
@@ -418,6 +435,14 @@ mod tests {
             assert!((cos(y) - y.cos()).abs() < 1e-12, "cos({y})");
             y += 0.173;
         }
+        let mut r = -70_000.3;
+        while r < 70_000.0 {
+            assert_eq!(round_i32(r), r.round_ties_even() as i32, "round_i32({r})");
+            r += 17.25;
+        }
+        assert_eq!(round_i32(2.5), 2);
+        assert_eq!(round_i32(-2.5), -2);
+        assert_eq!(round_i32(1e9 + 0.7), 1_000_000_001);
         assert!((pow(3.0, 2.5) - 3f64.powf(2.5)).abs() < 1e-10);
         assert!((exp_neg(2.0) - (-2f64).exp()).abs() < 1e-12);
         assert_eq!(imin(3, -2), -2);

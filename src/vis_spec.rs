@@ -338,23 +338,28 @@ impl Vis {
             (fade * 256.0) as u32,
         );
         copy_i32(&mut self.newh, &self.horizon, sw);
-        let mut px = g.cx - g.plot_w * 0.5 * sc;
-        let mut py = base_y;
-        let mut b = 0;
-        while b <= NB {
-            let (qx, qy) = if b < NB {
-                (
-                    g.cx + ((b as f64 + 0.5) / NB as f64 - 0.5) * g.plot_w * sc,
-                    base_y - self.hist[idx * NB + b] as f64 * g.amp * sc,
-                )
-            } else {
-                (g.cx + g.plot_w * 0.5 * sc, base_y)
-            };
-            self.horizon_line(s, px, py, qx, qy, col, front);
-            px = qx;
-            py = qy;
-            b += 1;
+        #[cfg(not(dos))]
+        {
+            let mut px = g.cx - g.plot_w * 0.5 * sc;
+            let mut py = base_y;
+            let mut b = 0;
+            while b <= NB {
+                let (qx, qy) = if b < NB {
+                    (
+                        g.cx + ((b as f64 + 0.5) / NB as f64 - 0.5) * g.plot_w * sc,
+                        base_y - self.hist[idx * NB + b] as f64 * g.amp * sc,
+                    )
+                } else {
+                    (g.cx + g.plot_w * 0.5 * sc, base_y)
+                };
+                self.horizon_line(s, px, py, qx, qy, col, front);
+                px = qx;
+                py = qy;
+                b += 1;
+            }
         }
+        #[cfg(dos)]
+        self.horizon_row(s, g, idx, sc, base_y, col, front);
         copy_i32(&mut self.horizon, &self.newh, sw);
     }
 
@@ -429,8 +434,64 @@ impl Vis {
         }
     }
 
-    /// [`Vis::horizon_line`] for DOS: stepped in 16.16 fixed point instead of converting
-    /// every pixel from floating point, which is slow on the Pentium's FPU.
+    /// The polyline of [`Vis::draw_history_row`] for DOS, all in 16.16 fixed point.
+    ///
+    /// On the small cube face a segment is only one to three pixels long, so the setup
+    /// counts: each point is converted from floating point once, with [`round_i32`] (no
+    /// FLDCW), the band positions are stepped, and [`Vis::horizon_seg`] divides by a table.
+    ///
+    /// # Arguments
+    /// * `s` - surface to draw on
+    /// * `g` - geometry
+    /// * `idx` - history row
+    /// * `sc` - perspective scale of the row
+    /// * `base_y` - its baseline on the screen
+    /// * `col` - colour
+    /// * `front` - the front row (gets a glow)
+    #[cfg(dos)]
+    #[allow(clippy::too_many_arguments)]
+    fn horizon_row(
+        &mut self,
+        s: &Surface,
+        g: &Spec3Geom,
+        idx: usize,
+        sc: f64,
+        base_y: f64,
+        col: u32,
+        front: bool,
+    ) {
+        let half = g.plot_w * 0.5 * sc;
+        let band = g.plot_w * sc / NB as f64;
+        let mut qx = round_i32((g.cx - half + 0.5 * band) * 65536.0);
+        let step = round_i32(band * 65536.0);
+        let base = base_y * 65536.0;
+        let k = g.amp * sc * 65536.0;
+        let base_i = round_i32(base);
+        let (mut px, mut py) = (round_i32((g.cx - half) * 65536.0), base_i);
+        let mut b = 0;
+        while b < NB {
+            let qy = round_i32(base - self.hist[idx * NB + b] as f64 * k);
+            self.horizon_seg(s, px, py, qx, qy, col, front);
+            px = qx;
+            py = qy;
+            qx += step;
+            b += 1;
+        }
+        self.horizon_seg(
+            s,
+            px,
+            py,
+            round_i32((g.cx + half) * 65536.0),
+            base_i,
+            col,
+            front,
+        );
+    }
+
+    /// A segment from (x0, y0) to (x1, y1) in 16.16 fixed point, drawn only where it lies
+    /// above the current horizon; raises the next horizon (`newh`). DOS only: the steps
+    /// come from a table of reciprocals instead of two divisions (46 cycles each on the
+    /// Pentium).
     ///
     /// # Arguments
     /// * `s` - surface to draw on
@@ -440,23 +501,26 @@ impl Vis {
     /// * `front` - the front row (gets a glow)
     #[cfg(dos)]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn horizon_line(
+    fn horizon_seg(
         &mut self,
         s: &Surface,
-        x0: f64,
-        y0: f64,
-        x1: f64,
-        y1: f64,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
         c: u32,
         front: bool,
     ) {
-        let dx = x1 - x0;
-        let dy = y1 - y0;
-        let n = (maxf(absf(dx), absf(dy)) as i32) + 1;
-        let mut fx = (x0 * 65536.0) as i32;
-        let mut fy = (y0 * 65536.0) as i32;
-        let sx = (dx * 65536.0) as i32 / n;
-        let sy = (dy * 65536.0) as i32 / n;
+        let (dx, dy) = (x1 - x0, y1 - y0);
+        let n = (imax(iabs(dx), iabs(dy)) >> 16) + 1;
+        // |dx|, |dy| < n pixels, so (d / 256) · (65536 / n) stays below 2^24
+        let (sx, sy) = if (n as usize) < RECIP_N {
+            let r = RECIP[n as usize];
+            (((dx >> 8) * r) >> 8, ((dy >> 8) * r) >> 8)
+        } else {
+            (dx / n, dy / n)
+        };
+        let (mut fx, mut fy) = (x0, y0);
         let mut i = 0;
         while i <= n {
             let x = fx >> 16;
@@ -479,6 +543,25 @@ impl Vis {
             i += 1;
         }
     }
+}
+
+/// Size of [`RECIP`]: longer segments (none on the DOS screen) are divided.
+#[cfg(dos)]
+const RECIP_N: usize = 1024;
+/// 65536 / n, rounded, for the segment steps of [`Vis::horizon_seg`].
+#[cfg(dos)]
+static RECIP: [i32; RECIP_N] = recip_table();
+
+/// Builds [`RECIP`].
+#[cfg(dos)]
+const fn recip_table() -> [i32; RECIP_N] {
+    let mut t = [0i32; RECIP_N];
+    let mut n = 1;
+    while n < RECIP_N {
+        t[n] = ((65536 + n / 2) / n) as i32;
+        n += 1;
+    }
+    t
 }
 
 /// Geometry of the 3D spectrum: plot width, centre, front baseline, vanishing point and

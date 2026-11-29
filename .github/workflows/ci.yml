@@ -175,7 +175,8 @@ jobs:
       - name: Self-test without hardware (every view, 4 s)
         run: python3 dos/selftest_check.py "$DEMO_SONG" dos-shots 4
       - name: Self-test, converting only the changed areas gives the same picture
-        # all views in turn and the benchmark; exit code 254 = a frame differs
+        # all views in turn and the benchmark; exit code 254 = a frame differs (or the
+        # fast rounding of math::round_i32 is wrong on the x87 FPU)
         run: |
           for v in 7 9; do
             set +e; dos/out/selftest "$DEMO_SONG" /tmp/check.raw 30 $((32768 + v)) > /dev/null; r=$?; set -e
