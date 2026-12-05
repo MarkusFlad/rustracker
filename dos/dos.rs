@@ -113,6 +113,10 @@ static mut BENCH_SECS: f64 = 0.0; // > 0: start the benchmark with this time per
 static mut BENCH_QUIT: bool = false; // quit when the benchmark has finished (RTRACK=B<n>)
 static mut HIGH_RATE: bool = false; // /H: the Sound Blaster 16 at 44.1 kHz instead of 22.05 kHz
 static mut MODEX: bool = false; // /X: mode X with three pages instead of mode 13h
+static mut VOLUME: u32 = VOL_MAX; // volume step, 0 (silent) ..= VOL_MAX
+static mut MIXER: u32 = MIX_NONE; // how the volume is set
+static mut MIXER_SAVED: [u32; 2] = [0; 2]; // the mixer's master volume before the program
+static mut VOL_GAIN: i32 = 1024; // without a mixer: gain of the output in 1/1024
                                 // mode X: the page drawn next (0..2), and when the last two pages were put on screen (ms)
 static mut PAGE: u32 = 0;
 static mut T_FLIP1: f64 = -1000.0;
@@ -277,6 +281,7 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         if SB.sixteen {
             sb16_config();
         }
+        volume_init(ver);
         // 22.05 kHz unless /H: mixing at 44.1 kHz took over 40 % of a Pentium 133, and the
         // samples of a MOD file rarely go above 16 kHz anyway
         SB.rate = if SB.sixteen && HIGH_RATE {
@@ -333,6 +338,7 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         sb_start();
         let ok = main_loop();
         sb_stop();
+        volume_restore();
         if !ok {
             no_interrupt_help();
             return 5;
@@ -395,6 +401,7 @@ pub extern "C" fn rust_irq(irq: u32) -> u32 {
         outb(0x20, 0x20);
         if hang {
             sb_stop();
+            volume_restore();
             log(b"The main loop has not finished a frame for 30 seconds.\r\n");
             return 1; // dos/entry.asm returns to DOS and reports where the loop was
         }
@@ -711,6 +718,16 @@ unsafe fn handle_key(code: u32, ext: bool) -> bool {
         vis_event(2);
         return false;
     }
+    // volume: arrow keys up/down, + and - on the keypad, and the + and - keys of the main
+    // keyboard on US layouts (= and -) and German layouts (+ and -)
+    if code == 0x48 || code == 0x4E || code == 0x0D || (code == 0x1B && !ext) {
+        volume_step(true);
+        return false;
+    }
+    if code == 0x50 || code == 0x4A || code == 0x0C || (code == 0x35 && !ext) {
+        volume_step(false);
+        return false;
+    }
     if code == 0x39 {
         let p = peek32(&raw const PAUSED) ^ 1;
         poke32(&raw mut PAUSED, p);
@@ -827,10 +844,15 @@ unsafe fn fill_half(h: u32) {
         return;
     }
     let mix = mp_render_int(BLOCK as usize) as usize;
+    let g = VOL_GAIN;
     let mut i = 0;
     while i < BLOCK as usize {
-        let l = *((mix + i * 8) as *const i32);
-        let r = *((mix + i * 8 + 4) as *const i32);
+        let mut l = *((mix + i * 8) as *const i32);
+        let mut r = *((mix + i * 8 + 4) as *const i32);
+        if g != 1024 {
+            l = soft_volume(l, g);
+            r = soft_volume(r, g);
+        }
         if SB.sixteen {
             *((dst + i * 4) as *mut i16) = clamp16(l) as i16;
             *((dst + i * 4 + 2) as *mut i16) = clamp16(r) as i16;
@@ -852,6 +874,12 @@ fn clamp16(v: i32) -> i32 {
     } else {
         v
     }
+}
+
+/// `v` (a mixed sample) times `g`/1024: the volume of cards without a mixer. A sample of
+/// up to 32 channels at full level (about 2^20) times 1024 still fits into 32 bits.
+fn soft_volume(v: i32, g: i32) -> i32 {
+    (v * g) >> 10
 }
 
 /// The block's channel scopes and master signal (like a worklet message).
@@ -947,6 +975,110 @@ unsafe fn sb16_config() {
         log_dec(SB.dma16);
         log(b")\r\n");
         SB.dma16 = dma16;
+    }
+}
+
+// ------------------------------------------------------------------ volume
+
+/// Steps of the volume above silence, 4 dB apart (60 dB in all).
+const VOL_MAX: u32 = 15;
+/// No mixer (Sound Blaster 2.0): the volume scales the samples.
+const MIX_NONE: u32 = 0;
+/// Sound Blaster Pro mixer (CT1345) and compatibles: master volume in register 22h, left in
+/// the high nibble, right in the low one; the cards use the upper three bits of each.
+const MIX_PRO: u32 = 1;
+/// Sound Blaster 16 mixer (CT1745): master volume left and right in registers 30h and 31h,
+/// 5 bits each (bits 7-3, 2 dB steps from -62 dB to 0 dB).
+const MIX_SB16: u32 = 2;
+/// Gain of each step without a mixer, in 1/1024 (4 dB steps, step 0 silent).
+const VOL_GAINS: [i32; 16] = [0, 2, 3, 4, 6, 10, 16, 26, 41, 65, 102, 162, 257, 408, 646, 1024];
+
+unsafe fn mixer_read(reg: u32) -> u32 {
+    outb(SB.port + 4, reg);
+    inb(SB.port + 5)
+}
+
+unsafe fn mixer_write(reg: u32, v: u32) {
+    outb(SB.port + 4, reg);
+    outb(SB.port + 5, v);
+}
+
+/// True if mixer register `reg` keeps a changed value in the bits `mask` (a real mixer
+/// chip); the register gets its old value back.
+unsafe fn mixer_answers(reg: u32, mask: u32) -> bool {
+    let old = mixer_read(reg);
+    let test = (old ^ mask) & 0xFF;
+    mixer_write(reg, test);
+    let ok = mixer_read(reg) & mask == test & mask;
+    mixer_write(reg, old);
+    ok
+}
+
+/// Finds out how the volume can be set on the card with DSP version `ver`, remembers the
+/// mixer's master volume (restored by [`volume_restore`]) and starts from it.
+unsafe fn volume_init(ver: u32) {
+    if ver >= 0x400 && mixer_answers(0x30, 0xF8) {
+        MIXER = MIX_SB16;
+        MIXER_SAVED = [mixer_read(0x30), mixer_read(0x31)];
+        let lvl = (MIXER_SAVED[0] >> 3) & 31; // 31 = 0 dB, 2 dB per level
+        VOLUME = (lvl + 1) >> 1;
+    } else if ver >= 0x300 && mixer_answers(0x22, 0xEE) {
+        MIXER = MIX_PRO;
+        let m = mixer_read(0x22);
+        MIXER_SAVED = [m, 0];
+        VOLUME = (m >> 4) & 15;
+    } else {
+        MIXER = MIX_NONE;
+        VOLUME = VOL_MAX;
+    }
+    if VOLUME > VOL_MAX {
+        VOLUME = VOL_MAX;
+    }
+    log(b"Volume (keys + and -): ");
+    if MIXER == MIX_SB16 {
+        log(b"master volume of the SB16 mixer\r\n");
+    } else if MIXER == MIX_PRO {
+        log(b"master volume of the SB Pro mixer\r\n");
+    } else {
+        log(b"in the mixing (no mixer)\r\n");
+    }
+}
+
+/// One step louder (`up`) or quieter. The SB Pro mixer has eight levels, so there a step
+/// is two of ours; the new volume is shown on the screen for a moment.
+unsafe fn volume_step(up: bool) {
+    let step = if MIXER == MIX_PRO { 2 } else { 1 };
+    let v = if up {
+        if VOLUME + step > VOL_MAX {
+            VOL_MAX
+        } else {
+            VOLUME + step
+        }
+    } else if VOLUME < step {
+        0
+    } else {
+        VOLUME - step
+    };
+    VOLUME = v;
+    if MIXER == MIX_SB16 {
+        let lvl = if v == 0 { 0 } else { 2 * v + 1 };
+        mixer_write(0x30, lvl << 3);
+        mixer_write(0x31, lvl << 3);
+    } else if MIXER == MIX_PRO {
+        mixer_write(0x22, (v << 4) | v);
+    } else {
+        poke32((&raw mut VOL_GAIN) as *mut u32, VOL_GAINS[v as usize] as u32);
+    }
+    vis_volume(v, VOL_MAX);
+}
+
+/// Gives the mixer back the master volume it had before the program started.
+unsafe fn volume_restore() {
+    if MIXER == MIX_SB16 {
+        mixer_write(0x30, MIXER_SAVED[0]);
+        mixer_write(0x31, MIXER_SAVED[1]);
+    } else if MIXER == MIX_PRO {
+        mixer_write(0x22, MIXER_SAVED[0]);
     }
 }
 
@@ -1663,6 +1795,7 @@ pub extern "C" fn rust_selftest(m: *const u8, len: u32, secs: u32, view: u32, ou
     unsafe {
         if check {
             check_rounding();
+            check_volume();
         }
         BASE = 0;
         HAS_TSC = rt_has_tsc() != 0;
@@ -1857,6 +1990,50 @@ unsafe fn mixer_check(m: *const u8, len: u32, secs: u32) -> u32 {
 }
 static mut CHECK: [u8; 64000] = [0; 64000];
 static mut MISMATCH: u32 = 0;
+
+/// Checks the volume of cards without a mixer: no overflow for loud mixes of many channels,
+/// halving at gain 512, steps that rise to unity gain, and the keys that change it.
+unsafe fn check_volume() {
+    if soft_volume(1_000_000, 1024) != 1_000_000
+        || soft_volume(-1_000_000, 646) != -630_860
+        || soft_volume(-32768, 512) != -16384
+        || soft_volume(32767, 0) != 0
+        || VOL_GAINS[VOL_MAX as usize] != 1024
+        || VOL_GAINS[0] != 0
+    {
+        MISMATCH += 1;
+    }
+    let mut i = 1;
+    while i <= VOL_MAX as usize {
+        if VOL_GAINS[i] <= VOL_GAINS[i - 1] {
+            MISMATCH += 1;
+        }
+        i += 1;
+    }
+    // the keys: (scan code, extended, volume afterwards); keypad / is not a volume key
+    let keys: [(u32, bool, u32); 7] = [
+        (0x4A, false, 14),
+        (0x50, true, 13),
+        (0x35, false, 12),
+        (0x35, true, 12),
+        (0x0D, false, 13),
+        (0x1B, false, 14),
+        (0x48, true, 15),
+    ];
+    VOLUME = VOL_MAX;
+    i = 0;
+    while i < 7 {
+        handle_key(keys[i].0, keys[i].1);
+        if VOLUME != keys[i].2 || VOL_GAIN != VOL_GAINS[VOLUME as usize] {
+            MISMATCH += 1;
+        }
+        i += 1;
+    }
+    handle_key(0x4E, false); // already the loudest
+    if VOLUME != VOL_MAX || VOL_GAIN != 1024 {
+        MISMATCH += 1;
+    }
+}
 
 /// Checks [`round_i32`] on the x87 FPU (the native tests run it on SSE): every miss counts
 /// as a mismatch.

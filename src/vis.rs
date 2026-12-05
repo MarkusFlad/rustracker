@@ -90,6 +90,9 @@ pub(crate) const N_VIEWS: u32 = 7;
 /// The order in which the view button steps through the views.
 pub(crate) const VIEW_ORDER: [u32; 7] = [V_OSC, V_SPEC, V_MANDEL, V_CUBE, V_VOXEL, V_LAKE, V_DEMO];
 
+/// How long [`Vis::show_volume`] stays on the screen, in ms.
+const VOLUME_MS: f64 = 1500.0;
+
 /// What the worklet reported with one slot: when it is heard and where the replayer was.
 pub(crate) struct Msg {
     pub(crate) valid: bool,
@@ -290,6 +293,10 @@ pub struct Vis {
     pub(crate) song_gen: u32,
     pub(crate) dirty_n: usize,
     pub(crate) dirty: [i32; 16],
+    // volume display (see Vis::show_volume): level, number of steps (0 = hidden), start in ms
+    pub(crate) osd_level: u32,
+    pub(crate) osd_max: u32,
+    pub(crate) osd_t0: f64,
     // benchmark (see vis_bench.rs)
     pub(crate) bn_state: u32,
     pub(crate) bn_secs: f64,
@@ -477,6 +484,9 @@ impl Vis {
             song_gen: 0,
             dirty_n: 0,
             dirty: [0; 16],
+            osd_level: 0,
+            osd_max: 0,
+            osd_t0: 0.0,
             bn_state: 0,
             bn_secs: 0.0,
             bn_scene: 0,
@@ -824,6 +834,7 @@ impl Vis {
             let ps = s.sub(panel.x, panel.y, panel.w, panel.h);
             self.draw_panel_cached(&ps, &panel, cur, pl, fresh);
         }
+        self.draw_volume(&vs, now);
         self.draw_bench(&vs, &s);
         // the benchmark result covers everything: draw it all again once it is closed
         self.c_valid = self.bn_state != crate::vis_bench::BN_DONE;
@@ -832,6 +843,46 @@ impl Vis {
             self.add_dirty(0, 0, self.w, self.h);
         }
         (&raw const self.fb) as *const u32
+    }
+
+    /// Shows the volume for a moment in the top left corner of the view (DOS: + and -).
+    ///
+    /// # Arguments
+    /// * `level` - current step, 0 (silent) ..= `max`
+    /// * `max` - number of steps above silence
+    pub fn show_volume(&mut self, level: u32, max: u32) {
+        self.osd_level = if level > max { max } else { level };
+        self.osd_max = max;
+        self.osd_t0 = -1.0; // starts with the next frame
+    }
+
+    /// Draws the volume shown by [`Vis::show_volume`] into the view `v` while it is fresh:
+    /// "VOLUME" and a bar of `max` segments. Lies in the view, which is drawn again every
+    /// frame anyway, so the cached bar and panel are not affected.
+    fn draw_volume(&mut self, v: &Surface, now: f64) {
+        if self.osd_max == 0 {
+            return;
+        }
+        if self.osd_t0 < 0.0 {
+            self.osd_t0 = now;
+        }
+        if now - self.osd_t0 > VOLUME_MS {
+            self.osd_max = 0;
+            return;
+        }
+        let fs = self.fs;
+        let n = self.osd_max as i32;
+        let w = (3 + 6 * 6 + 4 + 4 * n + 2) * fs;
+        let (x, y) = (3 * fs, 3 * fs);
+        v.fill_a(x, y, w, 13 * fs, BG, 210);
+        v.text(x + 3 * fs, y + 3 * fs, b"VOLUME", fs, AMBER);
+        let mut i = 0;
+        while i < n {
+            let sx = x + (3 + 6 * 6 + 4 + 4 * i) * fs;
+            let a = if (i as u32) < self.osd_level { 255 } else { 50 };
+            v.fill_a(sx, y + 3 * fs, 3 * fs, 7 * fs, PHOSPHOR, a);
+            i += 1;
+        }
     }
 
     /// Notes that the last frame changed the rectangle (x, y, w, h).
@@ -1129,6 +1180,43 @@ fn font_scale(css: f64, w: i32, h: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The volume appears in a small box in the view for 1.5 s and leaves no trace.
+    #[test]
+    fn volume_shows_for_a_moment() {
+        static mut A: Vis = Vis::new();
+        static mut B: Vis = Vis::new();
+        let a = unsafe { &mut *(&raw mut A) };
+        let b = unsafe { &mut *(&raw mut B) };
+        let pl = Box::new(Player::empty());
+        let frame = |v: &mut Vis, t: f64| -> Vec<u32> {
+            let p = v.frame(t, 320, 200, 1.0, &pl);
+            let n = (v.width() * v.height()) as usize;
+            unsafe { std::slice::from_raw_parts(p, n).to_vec() }
+        };
+        for t in [0.0, 40.0] {
+            assert_eq!(frame(a, t), frame(b, t));
+        }
+        b.show_volume(9, 15);
+        let fs = b.fs;
+        for t in [80.0, 1500.0] {
+            let (fa, fb) = (frame(a, t), frame(b, t));
+            let w = b.width() as usize;
+            let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
+            for i in 0..fa.len() {
+                if fa[i] != fb[i] {
+                    let (x, y) = (i % w, i / w);
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                }
+            }
+            assert!(x1 > x0, "the volume is shown at {t} ms");
+            assert!(
+                x1 - x0 < ((3 + 6 * 6 + 4 + 4 * 15 + 2) * fs) as usize
+                    && y1 - y0 < (13 * fs) as usize
+            );
+        }
+        assert_eq!(frame(a, 1700.0), frame(b, 1700.0), "gone after 1.5 s");
+    }
 
     #[test]
     fn view_button_skips_disabled_views() {

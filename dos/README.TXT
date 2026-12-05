@@ -25,6 +25,9 @@ Keys:     Esc        quit
           Space      pause
           S          stop (back to the start)
           Left/Right previous/next position
+          Up/Down    volume (also + and -: keypad or main keyboard); on a Sound
+                     Blaster 16 or Pro this is the card's master volume, which
+                     is set back when the program ends
           V          next view (only the enabled ones)
           3          spectrum 2D/3D
           P          colour palette (Mandelbrot, voxel)

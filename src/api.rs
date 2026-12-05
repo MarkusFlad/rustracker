@@ -434,6 +434,16 @@ pub extern "C" fn vis_bench_stop() {
     vis().bench_stop()
 }
 
+/// Shows the volume for a moment in the view (the DOS edition's + and - keys).
+///
+/// # Arguments
+/// * `level` - current step, 0 (silent) ..= `max`
+/// * `max` - number of steps above silence (the bar's segments)
+#[no_mangle]
+pub extern "C" fn vis_volume(level: u32, max: u32) {
+    vis().show_volume(level, max);
+}
+
 /// State of the benchmark.
 ///
 /// # Returns

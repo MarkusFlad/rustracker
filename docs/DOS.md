@@ -350,10 +350,37 @@ CTCM) sie eingerichtet hat; Windows 98 erledigt das, auch für den „MS-DOS-Mod
 Beim Beenden hält das Programm die Wiedergabe an (DSP-Befehle D5h/D9h bzw. D0h/DAh), maskiert
 den Interrupt, sperrt den DMA-Kanal und setzt den DSP zurück.
 
+### Lautstärke
+
+Unter DOS gibt es keine Lautstärkeregelung des Systems, deshalb hat das Programm eine eigene:
+Pfeil hoch und runter, + und - im Ziffernblock oder + und - der Haupttastatur (auf deutscher
+und US-Belegung). Es gibt 15 Stufen über der Stille, je 4 dB auseinander. Bei jeder Änderung
+zeigt die Ansicht für anderthalb Sekunden „VOLUME“ und einen Balken (`vis_volume`, gezeichnet
+vom Renderer). Wie die Lautstärke eingestellt wird, hängt von der Karte ab:
+
+| Karte | Weg | Auflösung |
+|---|---|---|
+| Sound Blaster 16 (DSP 4.x) | Gesamtlautstärke des Mixers CT1745: Register 30h (links) und 31h (rechts), Bits 7–3 | 32 Stufen zu 2 dB; das Programm nimmt jede zweite |
+| Sound Blaster Pro (DSP 3.x) und Kompatible | Gesamtlautstärke des Mixers CT1345: Register 22h, links im oberen, rechts im unteren Halbbyte | 8 Stufen; ein Tastendruck geht deshalb zwei Stufen des Programms weiter |
+| Sound Blaster 2.0 (DSP 2.x), ohne Mixer | die Samples selbst, im Interrupt mit einem Faktor in 1/1024 multipliziert | 15 Stufen zu 4 dB |
+
+Über den Mixer bleibt die volle Auflösung des Wandlers erhalten; leiser wird erst das analoge
+Signal. Das ist vor allem bei den 8-Bit-Karten besser, weil leise Musik dort sonst nur noch
+wenige Bits hätte. Ob ein Mixer da ist, prüft das Programm nicht nur an der DSP-Version: Es
+schreibt einen geänderten Wert in das Register und liest ihn zurück, bevor die Wiedergabe
+beginnt. Antwortet der Mixer nicht, regelt es wie beim Sound Blaster 2.0 die Samples. Die
+Anzeige der Ansichten bekommt das Signal immer in voller Lautstärke.
+
+Das Programm startet mit der Lautstärke, die der Mixer gerade hat, und stellt sie beim Beenden
+wieder her, sodass andere Programme die gewohnte Einstellung vorfinden. Beim Sound Blaster 16
+kann es lauter werden als nach dem Einschalten: Der Mixer startet bei 24 von 31 (−14 dB).
+
 ## Tastatur
 
 Der Tastatur-Interrupt bleibt gesperrt; das Programm liest die Scancodes in der Hauptschleife
-direkt vom Tastatur-Controller (Status an Port 64h, Daten an Port 60h). Ein eigener
+direkt vom Tastatur-Controller (Status an Port 64h, Daten an Port 60h). Weil das die rohen
+Scancodes sind und keine Zeichen, hängt die Lage einer Taste von der Belegung ab; für + und -
+reagiert das Programm deshalb auf die Tasten beider Belegungen, US und deutsch. Ein eigener
 Interrupt-Handler wäre aufwendiger und bringt hier nichts, weil die Hauptschleife ohnehin
 ständig läuft.
 
