@@ -8,7 +8,7 @@
 ; result goes back to RTRACK.COM in eax; a CPU exception returns 100h + vector.
 bits 32
 
-extern rust_main, rust_irq
+extern rust_main, rust_irq, rust_cleanup
 extern __bss_start, __bss_end, __image_end, __file_end, stack_top
 
 section .text.header progbits alloc exec
@@ -21,7 +21,7 @@ _image_start:
     dd __file_end               ; +16 bytes in the file
 
 section .text
-global _start, inb, outb, irq_enable, irq_disable
+global _start, inb, outb, inl, outl, irq_enable, irq_disable
 
 _start:
     mov ax, 0x10
@@ -129,6 +129,9 @@ exc_common:                     ; a CPU exception: back to DOS with 100h + vecto
     mov [ebx+44], edx
     add eax, 0x100
     mov esp, stack_top
+    push eax
+    call rust_cleanup           ; stops a running HD Audio stream (it would loop forever)
+    pop eax
     jmp exit_to_dos
 
 irq_common:                     ; [esp] = IRQ number
@@ -202,6 +205,17 @@ outb:                           ; (port, byte)
     mov edx, [esp+4]
     mov eax, [esp+8]
     out dx, al
+    ret
+
+inl:                            ; (port) -> 32 bits (PCI configuration space)
+    mov edx, [esp+4]
+    in eax, dx
+    ret
+
+outl:                           ; (port, 32 bits)
+    mov edx, [esp+4]
+    mov eax, [esp+8]
+    out dx, eax
     ret
 
 irq_enable:

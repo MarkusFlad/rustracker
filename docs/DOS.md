@@ -352,11 +352,68 @@ den Interrupt, sperrt den DMA-Kanal und setzt den DSP zurück.
 
 ### Ohne Sound Blaster
 
-Heutige PCs haben HD Audio statt eines Sound Blasters, und das lässt sich unter DOS nicht so
-ansprechen wie ein Sound Blaster. Findet das Programm keinen Sound Blaster (oder bekommt es
-`/N`), spielt es ohne Ton weiter: Die Musik wird genauso gemischt, nur in einen Puffer, den
-niemand abspielt. Den Takt gibt dann statt der Karte der Timer 0 des PC (der 8253/8254, den
-auch das BIOS für seine Uhr benutzt):
+Heutige PCs haben statt eines Sound Blasters Intel High Definition Audio (HD Audio). Findet das
+Programm keinen Sound Blaster, sucht es einen HD-Audio-Controller und spielt darüber. Gibt es
+keinen, der passt, oder bekommt es `/N`, spielt es ohne Ton.
+
+#### Über HD Audio
+
+Unter DOS gibt es für HD Audio keine Treiber, das Programm bringt deshalb einen eigenen kleinen
+mit. Die Aufgabe teilt sich in zwei Teile:
+
+* **Der Controller** (`dos/hda.rs`) ist ein PCI-Gerät. Das Programm sucht ihn über den
+  PCI-Konfigurationsraum (Ports CF8h/CFCh, Klasse 0403h), schaltet Speicherzugriff und
+  Busmaster ein und findet seine Register in einem Speicherfenster unter 4 GB. Weil das
+  Programm im Protected Mode ohne Paging läuft, liest und schreibt es sie direkt; ein
+  Real-Mode-Programm bräuchte dafür Tricks. Nach einem Reset melden sich die Codecs in
+  `STATESTS`. Befehle an einen Codec gehen über zwei Ringpuffer im Speicher: Der Controller
+  holt sie per DMA aus dem CORB und schreibt die Antworten in den RIRB. Das Programm fragt
+  dabei ab, statt auf Interrupts zu warten.
+* **Der Codec** (`src/hda_codec.rs`) ist der Chip an den Buchsen, meist ein Realtek ALC. Er ist
+  ein Graph aus nummerierten Knoten: Wandler (DACs), Mischer, Wahlschalter und die Anschlüsse
+  selbst, jeder mit seinen Eigenschaften und der Liste der Knoten, von denen er sein Signal
+  nehmen kann. Das Programm liest den ganzen Graphen aus und sucht die analogen Ausgänge: die
+  vorderen Kanäle des Line-Out, Kopfhörer und Lautsprecher, keine digitalen und keine, die laut
+  ihrer Konfiguration nicht angeschlossen sind. Von jedem sucht es in die Tiefe einen Weg zu
+  einem analogen DAC. Auf diesem Weg werden die Anschlüsse auf Ausgang gestellt (Kopfhörer mit
+  ihrem Verstärker), die Wahlschalter gesetzt, die benutzten Eingänge der Mischer eingeschaltet
+  und die anderen stummgeschaltet, die Verstärker auf 0 dB gestellt und der DAC auf den
+  Datenstrom 1 mit 44,1 kHz, 16 Bit, Stereo.
+
+Der Datenstrom ist ein Puffer aus zwei Hälften wie beim Sound Blaster, beschrieben durch eine
+Liste mit zwei Einträgen, die der Controller immer wieder per DMA liest. Seinen Interrupt
+braucht das Programm nicht; das erspart die Suche, auf welchem Interrupt er unter DOS landet.
+Stattdessen meldet sich der Timer 0 viermal pro Block (alle 5,8 ms), und `rust_irq` schaut nach,
+ob der Controller die Hälfte verlassen hat, die er gerade spielte (Register `LPIB`). Wenn ja,
+mischt es den nächsten Block hinein. Die Position im Puffer ist auch die Uhr der Anzeige, so
+genau wie sonst der DMA-Zähler des Sound Blasters.
+
+Die Lautstärke regelt der Verstärker auf dem Weg, der dem DAC am nächsten liegt; beim Realtek
+ALC898 ist das der Mischer 0Ch mit 0,75 dB pro Stufe. Das Programm startet bei −12 dB, weil
+Line-Outs bei 0 dB sehr laut sind. Beim Beenden hält es den Datenstrom an und setzt den
+Controller zurück; bei einem Absturz tut das `rust_cleanup`, sonst würde der Controller seinen
+Puffer endlos wiederholen.
+
+Auf einem Haswell-PC mit einem HDMI-Controller (00:03.0) und dem Controller des Chipsatzes
+(00:1B.0) mit Realtek ALC898 nimmt es Letzteren; den HDMI-Controller fragt es nur als letzten
+Versuch, weil er auf diesen Systemen den Grafiktreiber braucht. Die Meldungen nennen Controller,
+Codec und die Wege, etwa:
+
+```
+HD Audio at 00:1B.0 (8086:8C20): codecs 0004, codec 2 (10EC:0899), 44100 Hz, 14<0C<02 1B<0C<02
+```
+
+Ein Test prüft die Suche gegen den Inhalt von `/proc/asound/card*/codec#*` dieses Rechners
+(`tests/data/hda-codecs-haswell.txt`): Er spielt den Codec nach, Befehl für Befehl. Der Weg
+führt dort vom DAC 02h über den Mischer 0Ch zum grünen Line-Out hinten (14h) und zum
+Kopfhörer vorn (1Bh), während der HDMI-Codec keinen analogen Ausgang hat. Den Controller kann
+nur echte Hardware prüfen; DOSBox kennt kein HD Audio.
+
+#### Ganz ohne Ton
+
+Ohne Sound Blaster und ohne HD Audio (oder mit `/N`) wird die Musik genauso gemischt, nur in
+einen Puffer, den niemand abspielt. Den Takt gibt dann statt der Karte der Timer 0 des PC (der
+8253/8254, den auch das BIOS für seine Uhr benutzt):
 
 * `timer_start` stellt ihn auf Modus 2 mit dem Teiler 55411. Bei 1.193.182 Hz Eingangstakt
   kommt so alle 46,4 ms ein Interrupt (IRQ 0), so oft wie beim Sound Blaster nach jeder Hälfte
@@ -371,8 +428,8 @@ auch das BIOS für seine Uhr benutzt):
 
 Auch der Benchmark läuft so, samt Aufschlüsselung, und die Taktfrequenz misst er über den
 Timer. Weil das Mischen auch ohne Ton stattfindet, kosten die Bilder dieselbe Rechenzeit wie
-mit Ton. Getestet ist der Weg in DOSBox ohne Sound Blaster (`sbtype=none`, siehe Testen) und auf einem
-Haswell-PC von 2013.
+mit Ton. Getestet ist der Weg in DOSBox ohne Sound Blaster (`sbtype=none`, siehe Testen) und auf
+einem Haswell-PC von 2013.
 
 ### Lautstärke
 
@@ -418,7 +475,8 @@ RTRACK [options] [FILE.MOD]
   /B  benchmark: every view for 15 s, then a table (also in BENCH.TXT)
   /H  sound at 44.1 kHz instead of 22 kHz (Sound Blaster 16, costs speed)
   /X  VGA mode X with three pages instead of mode 13h (no waiting)
-  /N  no sound (also without a Sound Blaster): the timer runs the clock
+  /N  no sound (the timer runs the clock); without a Sound Blaster or
+      HD Audio (Intel, today's PCs) the program does that by itself
   /?  this help
 ```
 
@@ -507,6 +565,9 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
   AH=88h) oft nicht mehr richtig; dort braucht es HIMEM.SYS oder HIMEMX.
 * Der Timer-Interrupt ist während der Wiedergabe gesperrt (ohne Ton gehört er dem Programm);
   die DOS-Uhr bleibt in dieser Zeit stehen.
-* Ton nur mit einem Sound Blaster oder einer kompatiblen Karte, nicht über HD Audio.
+* Ton mit einem Sound Blaster oder einer kompatiblen Karte, oder über Intel HD Audio, wenn die
+  Register des Controllers unter 4 GB liegen. Die Wegsuche im Codec ist gegen einen Realtek
+  ALC898 geprüft; andere Codecs können Eigenheiten haben (externe Verstärker, die über GPIO
+  eingeschaltet werden wollen), die das Programm nicht kennt.
 * Mandelbrot, Würfel, Voxel und See sind für einen Pentium 133 zu aufwendig; sie laufen, aber
   langsam.

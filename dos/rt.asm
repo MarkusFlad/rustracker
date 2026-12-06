@@ -6,6 +6,7 @@ bits 32
 section .text
 
 global memcpy, memmove, memset, memcmp, bcmp, peek32, poke32, rt_has_tsc, rt_tsc
+global peek8, poke8, peek16, poke16
 
 memcpy:                         ; (dst, src, n) -> dst
     push esi
@@ -93,6 +94,29 @@ poke32:                         ; (addr, value), always written to memory
     mov eax, [esp+4]
     mov edx, [esp+8]
     mov [eax], edx
+    ret
+
+; byte and 16-bit versions, for device registers that must be accessed in their own width
+peek8:                          ; (addr) -> *addr (byte)
+    mov eax, [esp+4]
+    movzx eax, byte [eax]
+    ret
+
+poke8:                          ; (addr, value)
+    mov eax, [esp+4]
+    mov edx, [esp+8]
+    mov [eax], dl
+    ret
+
+peek16:                         ; (addr) -> *addr (16 bits)
+    mov eax, [esp+4]
+    movzx eax, word [eax]
+    ret
+
+poke16:                         ; (addr, value)
+    mov eax, [esp+4]
+    mov edx, [esp+8]
+    mov [eax], dx
     ret
 
 rt_has_tsc:                     ; () -> 1 if the CPU has a time stamp counter (RDTSC), else 0

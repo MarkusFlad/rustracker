@@ -16,9 +16,10 @@ Options:  /M   add the Mandelbrot zoom
                twice as many samples costs speed)
           /X   VGA mode X with three pages instead of mode 13h: draws into a
                hidden page and switches pages instead of waiting for the retrace
-          /N   no sound; without a Sound Blaster the program does that by itself
-               (today's PCs have HD Audio, which DOS programs cannot use like a
-               Sound Blaster): the PC's timer runs the clock instead of the card
+          /N   no sound: the PC's timer runs the clock instead of the card.
+               Without a Sound Blaster the program plays over Intel HD Audio
+               (today's PCs, with a small driver of its own); without that too
+               it plays silently by itself
           /?   help
           These views are too demanding for a Pentium 133 (Mandelbrot and
           voxel take several seconds per frame), so they are left out unless
@@ -46,7 +47,9 @@ Requirements
   * 16 MB RAM (the program needs about 10 MB of extended memory)
   * VGA
   * For sound: Sound Blaster 16 (22 kHz stereo, 16 bit; 44.1 kHz with /H) or
-    Sound Blaster 2.0/Pro (22 kHz mono, 8 bit). Without one it plays silently. The settings come from the BLASTER variable, e.g.
+    Sound Blaster 2.0/Pro (22 kHz mono, 8 bit), or Intel HD Audio (44.1 kHz
+    stereo, 16 bit; new and so far only checked against one Realtek codec).
+    Without any of them it plays silently. The settings come from the BLASTER variable, e.g.
     SET BLASTER=A220 I5 D1 H5 T6; a Sound Blaster 16 also reports its IRQ and
     DMA itself.
   * DOS in real mode: HIMEM.SYS is fine, EMM386/QEMM are not, and neither is a

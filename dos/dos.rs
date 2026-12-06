@@ -27,9 +27,19 @@ extern "C" {
     fn irq_disable();
     fn peek32(addr: *const u32) -> u32;
     fn poke32(addr: *mut u32, value: u32);
+    fn peek8(addr: *const u8) -> u32;
+    fn poke8(addr: *mut u8, value: u32);
+    fn peek16(addr: *const u16) -> u32;
+    fn poke16(addr: *mut u16, value: u32);
+    fn inl(port: u32) -> u32;
+    fn outl(port: u32, value: u32);
     fn rt_has_tsc() -> u32;
     fn rt_tsc() -> f64;
 }
+
+#[path = "hda.rs"]
+mod hda;
+use hda::*;
 
 /// Frames per Sound Blaster block (half the DMA buffer) = one renderer slot.
 const BLOCK: u32 = 1024;
@@ -268,20 +278,38 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
                 BENCH_QUIT = true;
             }
         }
+        let mut no_sb = false;
         if !SILENT && !sb_reset() {
             log(b"No Sound Blaster found at port ");
             log_hex(SB.port, 3);
-            log(b" (check the BLASTER variable): playing without sound.\r\n");
-            SILENT = true;
+            log(b" (check the BLASTER variable).\r\n");
+            no_sb = true;
         }
-        let ver = if SILENT { 0 } else { sb_version() };
-        if !SILENT && ver < 0x200 {
-            log(b"A Sound Blaster with DSP 2.0 or newer is required: playing without sound.\r\n");
-            SILENT = true;
+        let ver = if SILENT || no_sb { 0 } else { sb_version() };
+        if !SILENT && !no_sb && ver < 0x200 {
+            log(b"A Sound Blaster with DSP 2.0 or newer is required.\r\n");
+            no_sb = true;
         }
-        if SILENT {
-            // mixed as for a Sound Blaster 16, into the buffer that nobody plays; the
-            // timer's interrupt takes the place of the card's
+        if no_sb {
+            // today's PCs: Intel HD Audio, else without sound
+            VOLUME = VOL_HDA;
+            if hda_init(VOLUME, VOL_MAX) {
+                MIXER = MIX_HDA;
+                log(b"Volume (keys + and -): ");
+                if hda_volume(VOLUME, VOL_MAX) {
+                    log(b"amplifier of the codec\r\n");
+                } else {
+                    VOL_GAIN = VOL_GAINS[VOLUME as usize];
+                    log(b"in the mixing\r\n");
+                }
+            } else {
+                log(b"Playing without sound.\r\n");
+                SILENT = true;
+            }
+        }
+        if SILENT || HDA {
+            // mixed as for a Sound Blaster 16 (without sound into a buffer that nobody
+            // plays); the timer's interrupt takes the place of the card's
             SB.sixteen = true;
             SB.irq = 0;
         } else {
@@ -293,7 +321,9 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         }
         // 22.05 kHz unless /H: mixing at 44.1 kHz took over 40 % of a Pentium 133, and the
         // samples of a MOD file rarely go above 16 kHz anyway
-        SB.rate = if SB.sixteen && HIGH_RATE {
+        SB.rate = if HDA {
+            hda_buffer().0 // HD Audio codecs start at 44.1 kHz
+        } else if SB.sixteen && HIGH_RATE {
             44100
         } else if SB.sixteen {
             22050
@@ -313,7 +343,15 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
             log(b"No suitable DMA buffer.\r\n");
             return 4;
         }
-        if SILENT {
+        if HDA {
+            let (_, buf, half) = hda_buffer();
+            SB.buf = buf;
+            SB.half_bytes = half;
+            PIT_DIV = pit_divisor(SB.rate) / POLLS;
+            log(b"HD Audio, timer 0 polls the stream ");
+            log_dec(POLLS);
+            log(b" times per block, ");
+        } else if SILENT {
             PIT_DIV = pit_divisor(SB.rate);
             log(b"No sound: timer 0 runs the clock (IRQ 0, divisor ");
             log_dec(PIT_DIV);
@@ -351,15 +389,18 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         if MODEX {
             modex_init();
         }
-        if SILENT {
+        if SILENT || HDA {
             timer_start();
         } else {
             sb_start();
         }
+        let hda = HDA;
         let ok = main_loop();
         sound_stop();
         if !ok {
-            if SILENT {
+            if hda {
+                log(b"The HD Audio stream does not move (its position stays in the first half).\r\n");
+            } else if SILENT {
                 log(b"Timer 0 has not sent a single interrupt.\r\n");
             } else {
                 no_interrupt_help();
@@ -368,7 +409,9 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         }
         log(b"Stopped after ");
         log_dec(peek32(&raw const N_IRQ));
-        if SILENT {
+        if hda {
+            log(b" blocks (HD Audio).\r\n");
+        } else if SILENT {
             log(b" blocks (timer interrupts).\r\n");
         } else {
             log(b" blocks (Sound Blaster interrupts).\r\n");
@@ -408,21 +451,17 @@ pub extern "C" fn rust_irq(irq: u32) -> u32 {
     unsafe {
         let mut hang = false;
         if irq == SB.irq {
-            if !SILENT {
-                inb(SB.port + if SB.sixteen { 0x0F } else { 0x0E }); // acknowledge at the DSP
-            }
-            let h = NEXT_HALF;
-            if HAS_TSC {
-                let t = rt_tsc();
-                fill_half(h);
-                let d = (rt_tsc() - t) as u32;
-                poke32(&raw mut IRQ_CYC, peek32(&raw const IRQ_CYC) + d);
+            if HDA {
+                // the timer polls: has the stream left the half it was playing?
+                if hda_half_done(NEXT_HALF) {
+                    hang = block_done();
+                }
             } else {
-                fill_half(h);
+                if !SILENT {
+                    inb(SB.port + if SB.sixteen { 0x0F } else { 0x0E }); // acknowledge at the DSP
+                }
+                hang = block_done();
             }
-            NEXT_HALF = h ^ 1;
-            N_IRQ += 1;
-            hang = watchdog();
         }
         if irq >= 8 {
             outb(0xA0, 0x20);
@@ -435,6 +474,23 @@ pub extern "C" fn rust_irq(irq: u32) -> u32 {
         }
         0
     }
+}
+
+/// A half of the buffer has been played: mix the next block into it. Returns true if the
+/// watchdog fires.
+unsafe fn block_done() -> bool {
+    let h = NEXT_HALF;
+    if HAS_TSC {
+        let t = rt_tsc();
+        fill_half(h);
+        let d = (rt_tsc() - t) as u32;
+        poke32(&raw mut IRQ_CYC, peek32(&raw const IRQ_CYC) + d);
+    } else {
+        fill_half(h);
+    }
+    NEXT_HALF = h ^ 1;
+    N_IRQ += 1;
+    watchdog()
 }
 
 /// Watchdog: true when the main loop has not finished a frame for 30 seconds of playback
@@ -856,8 +912,28 @@ unsafe fn commit_pending() {
 /// Time of the audio being heard (ms since the start of playback), from the number of
 /// halves played and the DMA position; never runs backwards.
 unsafe fn audio_ms() -> f64 {
-    let n = peek32(&raw const N_IRQ);
-    let pos = if SILENT {
+    let mut n = peek32(&raw const N_IRQ);
+    let pos = if HDA {
+        // the stream position, read together with the block count (the poll may come in
+        // between); a half it has left but the poll has not seen yet counts too
+        let mut h;
+        let mut p;
+        loop {
+            h = peek32(&raw const NEXT_HALF);
+            p = hda_position();
+            let m = peek32(&raw const N_IRQ);
+            if m == n {
+                break;
+            }
+            n = m;
+        }
+        let frames = (p / 4) % BLOCK;
+        if p / (BLOCK * 4) != h {
+            BLOCK + frames
+        } else {
+            frames
+        }
+    } else if SILENT {
         pit_position()
     } else {
         dma_position() % BLOCK
@@ -1030,6 +1106,12 @@ const MIX_PRO: u32 = 1;
 /// Sound Blaster 16 mixer (CT1745): master volume left and right in registers 30h and 31h,
 /// 5 bits each (bits 7-3, 2 dB steps from -62 dB to 0 dB).
 const MIX_SB16: u32 = 2;
+/// HD Audio (dos/hda.rs): the output amplifier on the codec's path.
+const MIX_HDA: u32 = 3;
+/// Volume step at the start with HD Audio (-12 dB: line outs are loud at 0 dB).
+const VOL_HDA: u32 = 12;
+/// Timer interrupts per block with HD Audio (each looks at the stream position).
+const POLLS: u32 = 4;
 /// Gain of each step without a mixer, in 1/1024 (4 dB steps, step 0 silent).
 const VOL_GAINS: [i32; 16] = [0, 2, 3, 4, 6, 10, 16, 26, 41, 65, 102, 162, 257, 408, 646, 1024];
 
@@ -1106,6 +1188,8 @@ unsafe fn volume_step(up: bool) {
         mixer_write(0x31, lvl << 3);
     } else if MIXER == MIX_PRO {
         mixer_write(0x22, (v << 4) | v);
+    } else if MIXER == MIX_HDA && hda_volume(v, VOL_MAX) {
+        // the codec's amplifier
     } else {
         poke32((&raw mut VOL_GAIN) as *mut u32, VOL_GAINS[v as usize] as u32);
     }
@@ -1171,7 +1255,8 @@ unsafe fn parse_options(p: usize) -> bool {
                 log(b"  /B  benchmark: every view for 15 s, then a table (also in BENCH.TXT)\r\n");
                 log(b"  /H  sound at 44.1 kHz instead of 22 kHz (Sound Blaster 16, costs speed)\r\n");
                 log(b"  /X  VGA mode X with three pages instead of mode 13h (no waiting)\r\n");
-                log(b"  /N  no sound (also without a Sound Blaster): the timer runs the clock\r\n");
+                log(b"  /N  no sound (the timer runs the clock); without a Sound Blaster or\r\n");
+                log(b"      HD Audio (Intel, today's PCs) the program does that by itself\r\n");
                 log(b"  /?  this help\r\n");
                 return false;
             }
@@ -1368,7 +1453,10 @@ unsafe fn sb_stop() {
 
 /// Stops the sound: the Sound Blaster with its mixer setting, or timer 0 without sound.
 unsafe fn sound_stop() {
-    if SILENT {
+    if HDA {
+        timer_stop();
+        hda_stop();
+    } else if SILENT {
         timer_stop();
     } else {
         sb_stop();
@@ -1415,6 +1503,9 @@ unsafe fn timer_start() {
     fill_half(0);
     fill_half(1);
     NEXT_HALF = 0;
+    if HDA {
+        hda_start();
+    }
     outb(0x43, 0x34); // timer 0, low then high byte, mode 2 (rate generator)
     outb(0x40, PIT_DIV & 0xFF);
     outb(0x40, PIT_DIV >> 8);

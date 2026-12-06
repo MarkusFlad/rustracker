@@ -370,6 +370,8 @@ Gleitkomma auf der x87-FPU). Dazu kommen ein paar hundert Zeilen DOS-Schicht:
 |---|---|
 | `dos/stub.asm` | `RTRACK.COM`, 16-Bit-Lader: lädt `RTRACK.BIN` und den Song über XMS (oder INT 15h) in den Erweiterungsspeicher, reserviert den DMA-Puffer, schaltet VGA-Modus 13h ein und springt in den 32-Bit-Protected-Mode; danach stellt es Real Mode, Interrupt-Controller und Textmodus wieder her und zeigt die Meldungen des Programms |
 | `dos/entry.asm` | 32-Bit-Einstieg: Interrupt-Tabelle, Interrupt-Controller auf 20h–2Fh, FPU-Zustand im Interrupt sichern, Ports für Rust |
+| `dos/hda.rs` | Intel HD Audio ohne Sound Blaster: PCI-Suche, Reset, Befehlsringe CORB/RIRB, ein Ausgabestrom, dessen Position der Timer abfragt |
+| `src/hda_codec.rs` | Die Codec-Seite von HD Audio: Graph lesen, Weg vom DAC zu den analogen Buchsen suchen und einschalten (getestet gegen den Dump eines Realtek ALC898) |
 | `dos/dos.rs` | Sound Blaster 16 (22,05 kHz Stereo, 16 Bit; mit `/H` 44,1 kHz) oder 2.0/Pro (22 kHz Mono, 8 Bit) mit Auto-Init-DMA, gemischt im Interrupt; Tastatur; Umrechnung der RGBA-Bilder auf eine Palette, die dem Bild folgt (die 256 häufigsten Farben aus den 262 144 der VGA, die übrigen auf die nächstliegende abgebildet, ohne Dithering); Anzeige im Strahlrücklauf, mit `/X` im Mode X mit drei Bildseiten |
 | `dos/rt.asm` | `memcpy` und Co., die der Compiler aufruft |
 | `dos/rtrack.rs` | Crate-Wurzel: bindet `src/` mit `--cfg dos` ein (kleine Puffer, Linien in Festkomma statt vieler langsamer Gleitkomma-Umwandlungen) |
@@ -386,8 +388,9 @@ dos/package.sh /tmp/dos-site                            # ZIP und Seite
 
 Auf dem PC: `RTRACK [/M] [/W] [/V] [/B] [/H] [/X] [/N] [datei.mod]`, Tasten wie in der Framebuffer-Edition (Esc beendet),
 dazu die Lautstärke mit Pfeil hoch/runter oder + und - (beim Sound Blaster 16 und Pro über den Mixer der Karte,
-sonst im Mischer; [Details](docs/DOS.md#lautstärke)). Ohne Sound Blaster, etwa auf einem heutigen PC mit HD Audio, oder mit `/N`
-spielt es ohne Ton; den Takt gibt dann der Timer des PC ([Details](docs/DOS.md#ohne-sound-blaster)).
+sonst im Mischer; [Details](docs/DOS.md#lautstärke)). Ohne Sound Blaster spielt es über
+Intel HD Audio, den Ton heutiger PCs, mit einem eigenen kleinen Treiber; gibt es auch das nicht, oder mit `/N`, spielt es
+ohne Ton, und den Takt gibt der Timer des PC ([Details](docs/DOS.md#ohne-sound-blaster)).
 `/B` startet den [Benchmark](#benchmark). Der Ton läuft mit 22 kHz, weil das Mischen mit 44,1 kHz
 auf dem Pentium 133 über 40 % der Rechenzeit brauchte; `/H` schaltet 44,1 kHz ein. Gemischt wird
 unter DOS in Festkomma, weil die x87-FPU für jede Umwandlung in eine ganze Zahl viele Takte braucht.

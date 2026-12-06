@@ -40,6 +40,9 @@ pub mod api;
 pub mod fft;
 pub mod font;
 pub mod gfx;
+// the codec side of HD Audio for the DOS edition (dos/hda.rs); here only for its tests
+#[cfg(test)]
+mod hda_codec;
 pub mod math;
 pub mod replayer;
 pub mod spectrum;

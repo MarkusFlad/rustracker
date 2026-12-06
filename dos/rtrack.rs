@@ -18,6 +18,8 @@ pub mod fft;
 pub mod font;
 #[path = "../src/gfx.rs"]
 pub mod gfx;
+#[path = "../src/hda_codec.rs"]
+mod hda_codec;
 #[path = "../src/math.rs"]
 pub mod math;
 #[path = "../src/replayer.rs"]

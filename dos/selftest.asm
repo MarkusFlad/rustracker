@@ -6,7 +6,7 @@
 ; Port access is a no-op here; the interrupt is simulated inside rust_selftest.
 bits 32
 extern rust_selftest, rust_selftest_log
-global _start, inb, outb, irq_enable, irq_disable
+global _start, inb, outb, inl, outl, irq_enable, irq_disable
 
 section .text
 _start:
@@ -89,6 +89,10 @@ fail:
 inb:
     xor eax, eax
     ret
+inl:                            ; no PCI devices: every read gives all ones
+    mov eax, 0xFFFFFFFF
+    ret
+outl:
 outb:
 irq_enable:
 irq_disable:
