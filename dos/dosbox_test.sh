@@ -1,6 +1,7 @@
 #!/bin/sh
 # Runs RTRACK.COM in DOSBox (SB16, XMS, no window) and checks the message it prints on exit.
-#   dos/dosbox_test.sh [CORE] [SECONDS] [NAME] [bench]     defaults: dynamic 8 dosbox
+#   dos/dosbox_test.sh [CORE] [SECONDS] [NAME] [bench|play] [SBTYPE]
+#   defaults: dynamic 8 dosbox play sb16; SBTYPE none: no Sound Blaster (timer as the clock)
 # With "bench" RTRACK runs its benchmark with SECONDS per scene instead of playing SECONDS
 # seconds, and NAME-bench.txt gets the table it writes to BENCH.TXT.
 # Writes, in dos/out: NAME-result.txt (what RTRACK.COM printed), NAME.log (DOSBox output,
@@ -11,6 +12,7 @@ CORE=${1:-dynamic}
 SECS=${2:-8}
 NAME=${3:-dosbox}
 MODE=${4:-play}
+SBTYPE=${5:-sb16}
 CPUTYPE=auto
 if [ "$MODE" = bench ]; then
     OPT=B$SECS
@@ -34,7 +36,7 @@ cycles=max
 [mixer]
 rate=44100
 [sblaster]
-sbtype=sb16
+sbtype=$SBTYPE
 sbbase=220
 irq=5
 dma=1
@@ -71,6 +73,9 @@ cat $NAME.log
 echo "--- RTRACK.COM said:"
 cat $NAME-result.txt
 grep -q "Bye!" $NAME-result.txt
+if [ "$SBTYPE" = none ]; then
+    grep -q "timer interrupts" $NAME-result.txt
+fi
 if [ "$MODE" = bench ]; then
     mv BENCH.TXT $NAME-bench.txt
     grep -q "SCORE" $NAME-bench.txt

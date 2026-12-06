@@ -384,9 +384,10 @@ python3 dos/selftest_check.py www/drozerix_-_neon_techno.mod /tmp/dos   # alle A
 dos/package.sh /tmp/dos-site                            # ZIP und Seite
 ```
 
-Auf dem PC: `RTRACK [/M] [/W] [/V] [/B] [/H] [/X] [datei.mod]`, Tasten wie in der Framebuffer-Edition (Esc beendet),
+Auf dem PC: `RTRACK [/M] [/W] [/V] [/B] [/H] [/X] [/N] [datei.mod]`, Tasten wie in der Framebuffer-Edition (Esc beendet),
 dazu die Lautstärke mit Pfeil hoch/runter oder + und - (beim Sound Blaster 16 und Pro über den Mixer der Karte,
-sonst im Mischer; [Details](docs/DOS.md#lautstärke)).
+sonst im Mischer; [Details](docs/DOS.md#lautstärke)). Ohne Sound Blaster, etwa auf einem heutigen PC mit HD Audio, oder mit `/N`
+spielt es ohne Ton; den Takt gibt dann der Timer des PC ([Details](docs/DOS.md#ohne-sound-blaster)).
 `/B` startet den [Benchmark](#benchmark). Der Ton läuft mit 22 kHz, weil das Mischen mit 44,1 kHz
 auf dem Pentium 133 über 40 % der Rechenzeit brauchte; `/H` schaltet 44,1 kHz ein. Gemischt wird
 unter DOS in Festkomma, weil die x87-FPU für jede Umwandlung in eine ganze Zahl viele Takte braucht.

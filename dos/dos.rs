@@ -113,6 +113,8 @@ static mut BENCH_SECS: f64 = 0.0; // > 0: start the benchmark with this time per
 static mut BENCH_QUIT: bool = false; // quit when the benchmark has finished (RTRACK=B<n>)
 static mut HIGH_RATE: bool = false; // /H: the Sound Blaster 16 at 44.1 kHz instead of 22.05 kHz
 static mut MODEX: bool = false; // /X: mode X with three pages instead of mode 13h
+static mut SILENT: bool = false; // no Sound Blaster (or /N): timer 0 drives the clock
+static mut PIT_DIV: u32 = 0; // without sound: divisor of timer 0 for one block
 static mut VOLUME: u32 = VOL_MAX; // volume step, 0 (silent) ..= VOL_MAX
 static mut MIXER: u32 = MIX_NONE; // how the volume is set
 static mut MIXER_SAVED: [u32; 2] = [0; 2]; // the mixer's master volume before the program
@@ -266,22 +268,29 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
                 BENCH_QUIT = true;
             }
         }
-        if !sb_reset() {
+        if !SILENT && !sb_reset() {
             log(b"No Sound Blaster found at port ");
             log_hex(SB.port, 3);
-            log(b" (check the BLASTER variable).\r\n");
-            return 2;
+            log(b" (check the BLASTER variable): playing without sound.\r\n");
+            SILENT = true;
         }
-        let ver = sb_version();
-        if ver < 0x200 {
-            log(b"A Sound Blaster with DSP 2.0 or newer is required.\r\n");
-            return 2;
+        let ver = if SILENT { 0 } else { sb_version() };
+        if !SILENT && ver < 0x200 {
+            log(b"A Sound Blaster with DSP 2.0 or newer is required: playing without sound.\r\n");
+            SILENT = true;
         }
-        SB.sixteen = ver >= 0x400;
-        if SB.sixteen {
-            sb16_config();
+        if SILENT {
+            // mixed as for a Sound Blaster 16, into the buffer that nobody plays; the
+            // timer's interrupt takes the place of the card's
+            SB.sixteen = true;
+            SB.irq = 0;
+        } else {
+            SB.sixteen = ver >= 0x400;
+            if SB.sixteen {
+                sb16_config();
+            }
+            volume_init(ver);
         }
-        volume_init(ver);
         // 22.05 kHz unless /H: mixing at 44.1 kHz took over 40 % of a Pentium 133, and the
         // samples of a MOD file rarely go above 16 kHz anyway
         SB.rate = if SB.sixteen && HIGH_RATE {
@@ -304,23 +313,30 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
             log(b"No suitable DMA buffer.\r\n");
             return 4;
         }
-        log(b"Sound Blaster ");
-        if SB.sixteen {
-            log(b"16");
+        if SILENT {
+            PIT_DIV = pit_divisor(SB.rate);
+            log(b"No sound: timer 0 runs the clock (IRQ 0, divisor ");
+            log_dec(PIT_DIV);
+            log(b"), ");
         } else {
-            log(b"Pro");
+            log(b"Sound Blaster ");
+            if SB.sixteen {
+                log(b"16");
+            } else {
+                log(b"Pro");
+            }
+            log(b" at ");
+            log_hex(SB.port, 3);
+            log(b", IRQ ");
+            log_dec(SB.irq);
+            log(b", DMA ");
+            log_dec(if SB.sixteen { SB.dma16 } else { SB.dma8 });
+            log(b", DSP ");
+            log_dec(ver >> 8);
+            log(b".");
+            log_dec(ver & 255);
+            log(b", ");
         }
-        log(b" at ");
-        log_hex(SB.port, 3);
-        log(b", IRQ ");
-        log_dec(SB.irq);
-        log(b", DMA ");
-        log_dec(if SB.sixteen { SB.dma16 } else { SB.dma8 });
-        log(b", DSP ");
-        log_dec(ver >> 8);
-        log(b".");
-        log_dec(ver & 255);
-        log(b", ");
         log_dec(SB.rate);
         log(b" Hz, buffer at ");
         log_hex(SB.buf, 8);
@@ -335,17 +351,28 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         if MODEX {
             modex_init();
         }
-        sb_start();
+        if SILENT {
+            timer_start();
+        } else {
+            sb_start();
+        }
         let ok = main_loop();
-        sb_stop();
-        volume_restore();
+        sound_stop();
         if !ok {
-            no_interrupt_help();
+            if SILENT {
+                log(b"Timer 0 has not sent a single interrupt.\r\n");
+            } else {
+                no_interrupt_help();
+            }
             return 5;
         }
         log(b"Stopped after ");
         log_dec(peek32(&raw const N_IRQ));
-        log(b" blocks (Sound Blaster interrupts).\r\n");
+        if SILENT {
+            log(b" blocks (timer interrupts).\r\n");
+        } else {
+            log(b" blocks (Sound Blaster interrupts).\r\n");
+        }
         log_bench(info_phys);
         log(b"Bye!\r\n");
         0
@@ -381,7 +408,9 @@ pub extern "C" fn rust_irq(irq: u32) -> u32 {
     unsafe {
         let mut hang = false;
         if irq == SB.irq {
-            inb(SB.port + if SB.sixteen { 0x0F } else { 0x0E }); // acknowledge at the DSP
+            if !SILENT {
+                inb(SB.port + if SB.sixteen { 0x0F } else { 0x0E }); // acknowledge at the DSP
+            }
             let h = NEXT_HALF;
             if HAS_TSC {
                 let t = rt_tsc();
@@ -400,8 +429,7 @@ pub extern "C" fn rust_irq(irq: u32) -> u32 {
         }
         outb(0x20, 0x20);
         if hang {
-            sb_stop();
-            volume_restore();
+            sound_stop();
             log(b"The main loop has not finished a frame for 30 seconds.\r\n");
             return 1; // dos/entry.asm returns to DOS and reports where the loop was
         }
@@ -429,6 +457,8 @@ unsafe fn main_loop() -> bool {
     let mut e0 = false;
     let mut first = true;
     let mut frame = 0u32;
+    let mut waited = 0u32; // frames that waited for the vertical retrace
+    let t_start = tsc();
     loop {
         let c0 = tsc();
         let ms0 = audio_ms();
@@ -459,9 +489,14 @@ unsafe fn main_loop() -> bool {
         if bench == 2 && BENCH_QUIT {
             return true;
         }
-        // a frame takes at least one vertical retrace (1/70 s): after 100 frames without
-        // a single interrupt, interrupt or DMA channel of the card are not what we use
-        if frame == 100 && peek32(&raw const N_IRQ) == 0 {
+        // after 100 frames without a single interrupt, interrupt or DMA channel of the card
+        // are not what we use. A frame normally waits for a vertical retrace (1/70 s); the
+        // benchmark does not, and a fast PC draws 100 frames before the first block is
+        // over, so there it also takes 10^9 clock cycles (7 s at 133 MHz, 0.3 s at 3.5 GHz)
+        if frame >= 100
+            && peek32(&raw const N_IRQ) == 0
+            && (waited >= 100 || !HAS_TSC || tsc() - t_start > 1e9)
+        {
             return false;
         }
         let fb = vis_frame(now, SW, SH, 0.5) as usize;
@@ -482,6 +517,7 @@ unsafe fn main_loop() -> bool {
         if !MODEX {
             if bench != 1 {
                 wait_retrace(); // the benchmark measures without waiting for the retrace (70 Hz)
+                waited += 1;
             }
             c5 = tsc();
             write_dac();
@@ -720,11 +756,11 @@ unsafe fn handle_key(code: u32, ext: bool) -> bool {
     }
     // volume: arrow keys up/down, + and - on the keypad, and the + and - keys of the main
     // keyboard on US layouts (= and -) and German layouts (+ and -)
-    if code == 0x48 || code == 0x4E || code == 0x0D || (code == 0x1B && !ext) {
+    if !SILENT && (code == 0x48 || code == 0x4E || code == 0x0D || (code == 0x1B && !ext)) {
         volume_step(true);
         return false;
     }
-    if code == 0x50 || code == 0x4A || code == 0x0C || (code == 0x35 && !ext) {
+    if !SILENT && (code == 0x50 || code == 0x4A || code == 0x0C || (code == 0x35 && !ext)) {
         volume_step(false);
         return false;
     }
@@ -821,7 +857,11 @@ unsafe fn commit_pending() {
 /// halves played and the DMA position; never runs backwards.
 unsafe fn audio_ms() -> f64 {
     let n = peek32(&raw const N_IRQ);
-    let pos = dma_position() % BLOCK;
+    let pos = if SILENT {
+        pit_position()
+    } else {
+        dma_position() % BLOCK
+    };
     let t = (n * BLOCK + pos) as f64 * 1000.0 / SB.rate as f64;
     if t > LAST_T {
         LAST_T = t;
@@ -1121,6 +1161,8 @@ unsafe fn parse_options(p: usize) -> bool {
                 HIGH_RATE = true; // H
             } else if o == 88 {
                 MODEX = true; // X
+            } else if o == 78 {
+                SILENT = true; // N
             } else {
                 log(b"RTRACK [options] [FILE.MOD]\r\n");
                 log(b"  /M  add the Mandelbrot zoom (slow)\r\n");
@@ -1129,6 +1171,7 @@ unsafe fn parse_options(p: usize) -> bool {
                 log(b"  /B  benchmark: every view for 15 s, then a table (also in BENCH.TXT)\r\n");
                 log(b"  /H  sound at 44.1 kHz instead of 22 kHz (Sound Blaster 16, costs speed)\r\n");
                 log(b"  /X  VGA mode X with three pages instead of mode 13h (no waiting)\r\n");
+                log(b"  /N  no sound (also without a Sound Blaster): the timer runs the clock\r\n");
                 log(b"  /?  this help\r\n");
                 return false;
             }
@@ -1321,6 +1364,72 @@ unsafe fn sb_stop() {
         outb(0x0A, 4 | SB.dma8);
     }
     sb_reset();
+}
+
+/// Stops the sound: the Sound Blaster with its mixer setting, or timer 0 without sound.
+unsafe fn sound_stop() {
+    if SILENT {
+        timer_stop();
+    } else {
+        sb_stop();
+        volume_restore();
+    }
+}
+
+// ------------------------------------------------------------------ without sound
+
+/// Input clock of timer 0 (the 8253/8254 of the PC), in Hz.
+const PIT_HZ: f64 = 1_193_182.0;
+
+/// Divisor of timer 0 for one block at `rate` frames per second (55411 at 22.05 kHz: an
+/// interrupt every 46.4 ms, like the Sound Blaster's after each half of the buffer).
+fn pit_divisor(rate: u32) -> u32 {
+    let d = (PIT_HZ * BLOCK as f64 / rate as f64 + 0.5) as u32;
+    if d > 65535 {
+        65535
+    } else {
+        d
+    }
+}
+
+/// Frames of the current block that have passed when timer 0, counting down from `div` to
+/// 1 (mode 2), reads `count`.
+fn pit_frames(count: u32, div: u32) -> u32 {
+    let c = if count == 0 || count > div { div } else { count };
+    (div - c) * BLOCK / div
+}
+
+/// Position in the current block from timer 0, like [`dma_position`] with sound.
+unsafe fn pit_position() -> u32 {
+    outb(0x43, 0x00); // latch the count of timer 0
+    let lo = inb(0x40);
+    let hi = inb(0x40);
+    pit_frames((hi << 8) | lo, PIT_DIV)
+}
+
+/// Starts playback without sound: two blocks ahead as with the Sound Blaster, then timer 0
+/// interrupts once per block (IRQ 0, otherwise masked during playback) and
+/// [`rust_irq`] mixes the next one into the buffer that nobody plays. The renderer gets the
+/// same data at the same pace as with sound.
+unsafe fn timer_start() {
+    fill_half(0);
+    fill_half(1);
+    NEXT_HALF = 0;
+    outb(0x43, 0x34); // timer 0, low then high byte, mode 2 (rate generator)
+    outb(0x40, PIT_DIV & 0xFF);
+    outb(0x40, PIT_DIV >> 8);
+    unmask_irq(0);
+    irq_enable();
+}
+
+/// Masks the timer's interrupt again and sets timer 0 back to the BIOS rate (18.2 Hz).
+/// RTRACK.COM does that once more on every exit, in case the program stops on an error.
+unsafe fn timer_stop() {
+    irq_disable();
+    mask_irq(0);
+    outb(0x43, 0x36);
+    outb(0x40, 0);
+    outb(0x40, 0);
 }
 
 fn dma8_page(c: u32) -> u32 {
@@ -1796,6 +1905,7 @@ pub extern "C" fn rust_selftest(m: *const u8, len: u32, secs: u32, view: u32, ou
         if check {
             check_rounding();
             check_volume();
+            check_silent();
         }
         BASE = 0;
         HAS_TSC = rt_has_tsc() != 0;
@@ -2033,6 +2143,31 @@ unsafe fn check_volume() {
     if VOLUME != VOL_MAX || VOL_GAIN != 1024 {
         MISMATCH += 1;
     }
+}
+
+/// Checks the clock without sound: the timer's divisor for one block, the position in the
+/// block from its count, and that the volume keys do nothing.
+unsafe fn check_silent() {
+    if pit_divisor(22050) != 55411
+        || pit_divisor(44100) != 27706
+        || pit_frames(55411, 55411) != 0
+        || pit_frames(27705, 55411) != 512
+        || pit_frames(1, 55411) != 1023
+        || pit_frames(0, 55411) != 0
+        || pit_frames(60000, 55411) != 0
+    {
+        MISMATCH += 1;
+    }
+    SILENT = true;
+    VOLUME = 9;
+    handle_key(0x48, true);
+    handle_key(0x4A, false);
+    if VOLUME != 9 {
+        MISMATCH += 1;
+    }
+    SILENT = false;
+    VOLUME = VOL_MAX;
+    VOL_GAIN = 1024;
 }
 
 /// Checks [`round_i32`] on the x87 FPU (the native tests run it on SSE): every miss counts

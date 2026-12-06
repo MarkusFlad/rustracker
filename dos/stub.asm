@@ -229,6 +229,11 @@ rm_back:
     out 21h, al
     mov al, [pic2]
     out 0A1h, al
+    mov al, 36h                 ; timer 0 back to the BIOS rate (18.2 Hz): without sound the
+    out 43h, al                 ; program runs it once per block, and it may have stopped
+    xor al, al                  ; on an error before setting it back itself
+    out 40h, al
+    out 40h, al
     sti
     mov ax, 3
     int 10h

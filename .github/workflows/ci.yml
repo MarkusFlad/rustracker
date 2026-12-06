@@ -191,6 +191,9 @@ jobs:
       - name: DOSBox, 30 s of playback (normal core)
         continue-on-error: true
         run: dos/dosbox_test.sh normal 30 normal
+      - name: DOSBox without a Sound Blaster, 15 s (timer 0 as the clock)
+        continue-on-error: true
+        run: dos/dosbox_test.sh normal 15 nosb play none
       - name: DOSBox, benchmark with 3 s per scene (normal core)
         # DOSBox numbers depend on its cycles setting, not on a real PC: a rough regression check
         continue-on-error: true
@@ -201,7 +204,7 @@ jobs:
           cp dos-shots/*.png dos-site/
           # what DOSBox and RTRACK.COM printed, and the link map (to look up a crash address)
           cp dos/out/bench-bench.txt dos-site/bench.txt || true
-          for n in dosbox normal bench; do
+          for n in dosbox normal bench nosb; do
             cp dos/out/$n-result.txt dos-site/ || true
             cp dos/out/$n.log dos-site/$n.txt || true
             for k in 1 2; do

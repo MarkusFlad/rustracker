@@ -16,6 +16,9 @@ Options:  /M   add the Mandelbrot zoom
                twice as many samples costs speed)
           /X   VGA mode X with three pages instead of mode 13h: draws into a
                hidden page and switches pages instead of waiting for the retrace
+          /N   no sound; without a Sound Blaster the program does that by itself
+               (today's PCs have HD Audio, which DOS programs cannot use like a
+               Sound Blaster): the PC's timer runs the clock instead of the card
           /?   help
           These views are too demanding for a Pentium 133 (Mandelbrot and
           voxel take several seconds per frame), so they are left out unless
@@ -42,13 +45,14 @@ Requirements
     a few frames per second there.
   * 16 MB RAM (the program needs about 10 MB of extended memory)
   * VGA
-  * Sound Blaster 16 (22 kHz stereo, 16 bit; 44.1 kHz with /H) or Sound Blaster 2.0/Pro
-    (22 kHz mono, 8 bit). The settings come from the BLASTER variable, e.g.
+  * For sound: Sound Blaster 16 (22 kHz stereo, 16 bit; 44.1 kHz with /H) or
+    Sound Blaster 2.0/Pro (22 kHz mono, 8 bit). Without one it plays silently. The settings come from the BLASTER variable, e.g.
     SET BLASTER=A220 I5 D1 H5 T6; a Sound Blaster 16 also reports its IRQ and
     DMA itself.
   * DOS in real mode: HIMEM.SYS is fine, EMM386/QEMM are not, and neither is a
     Windows DOS box. Easiest: press F8 while booting and skip EMM386, or use a
-    boot floppy without a memory manager.
+    boot floppy without a memory manager. On FreeDOS: load HIMEMX, but not
+    JEMMEX or JEMM386 (a boot menu entry of its own in CONFIG.SYS helps).
 
 Tested on a Pentium 133 with 96 MB RAM, a Hercules Dynamite 128 (PCI, Tseng
 ET6000) and a Sound Blaster 16 under MS-DOS 5.0 and in the MS-DOS mode of

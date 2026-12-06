@@ -350,6 +350,29 @@ CTCM) sie eingerichtet hat; Windows 98 erledigt das, auch für den „MS-DOS-Mod
 Beim Beenden hält das Programm die Wiedergabe an (DSP-Befehle D5h/D9h bzw. D0h/DAh), maskiert
 den Interrupt, sperrt den DMA-Kanal und setzt den DSP zurück.
 
+### Ohne Sound Blaster
+
+Heutige PCs haben HD Audio statt eines Sound Blasters, und das lässt sich unter DOS nicht so
+ansprechen wie ein Sound Blaster. Findet das Programm keinen Sound Blaster (oder bekommt es
+`/N`), spielt es ohne Ton weiter: Die Musik wird genauso gemischt, nur in einen Puffer, den
+niemand abspielt. Den Takt gibt dann statt der Karte der Timer 0 des PC (der 8253/8254, den
+auch das BIOS für seine Uhr benutzt):
+
+* `timer_start` stellt ihn auf Modus 2 mit dem Teiler 55411. Bei 1.193.182 Hz Eingangstakt
+  kommt so alle 46,4 ms ein Interrupt (IRQ 0), so oft wie beim Sound Blaster nach jeder Hälfte
+  des Puffers. `rust_irq` behandelt diesen Interrupt wie den der Karte, nur ohne Bestätigung am
+  DSP: Es mischt den nächsten Block, und der Renderer bekommt dieselben Daten im selben Takt.
+* Die Uhr der Anzeige zählt diese Interrupts. Die Lage innerhalb eines Blocks liest
+  `pit_position` aus dem Zähler des Timers (Port 43h zum Festhalten, dann Port 40h), so wie
+  sonst aus dem DMA-Zähler.
+* Beim Beenden bekommt der Timer seinen alten Teiler (65536, also 18,2 Hz) zurück. Das macht
+  `RTRACK.COM` auf jedem Weg zurück zu DOS noch einmal, falls das Programm vorher mit einem
+  Fehler endet.
+
+Auch der Benchmark läuft so, samt Aufschlüsselung, und die Taktfrequenz misst er über den
+Timer. Weil das Mischen auch ohne Ton stattfindet, kosten die Bilder dieselbe Rechenzeit wie
+mit Ton. Getestet ist der Weg in DOSBox ohne Sound Blaster (`sbtype=none`, siehe Testen).
+
 ### Lautstärke
 
 Unter DOS gibt es keine Lautstärkeregelung des Systems, deshalb hat das Programm eine eigene:
@@ -394,6 +417,7 @@ RTRACK [options] [FILE.MOD]
   /B  benchmark: every view for 15 s, then a table (also in BENCH.TXT)
   /H  sound at 44.1 kHz instead of 22 kHz (Sound Blaster 16, costs speed)
   /X  VGA mode X with three pages instead of mode 13h (no waiting)
+  /N  no sound (also without a Sound Blaster): the timer runs the clock
   /?  this help
 ```
 
@@ -407,7 +431,8 @@ Ansichten vor.
 `/B` (oder die Taste B) startet den Benchmark, den alle Editionen gemeinsam haben
 (`src/vis_bench.rs`, beschrieben in der [README](../README.md#benchmark)). Er nimmt alle
 Ansichten, auch die ohne Option, startet den Song von vorn und misst jede Ansicht 15 Sekunden
-lang. Die Zeit kommt wie immer aus der Abspielposition des Sound Blasters. Während er läuft,
+lang. Die Zeit kommt wie immer aus der Abspielposition des Sound Blasters (ohne Ton aus dem
+Timer). Während er läuft,
 wartet die Hauptschleife nicht auf den Strahlrücklauf, sonst würde jede schnelle Ansicht
 70 Bilder pro Sekunde zeigen. Die Tabelle erscheint auf dem Bildschirm (jede Taste schließt sie,
 Esc beendet), beim Beenden in den Meldungen und in `BENCH.TXT`. `SET RTRACK=B3` misst 3 Sekunden
@@ -459,6 +484,8 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
   macht mit `RTRACK=B3` den Benchmark; die Tabelle steht auf der DOS-Seite. Ihre Zahlen hängen
   von der DOSBox-Einstellung `cycles` ab und taugen nur, um Verschlechterungen zu bemerken.
   Der Testrahmen kann den Benchmark ebenfalls laufen lassen (Ansicht 9), mit simulierter Zeit.
+  Ein vierter Lauf startet DOSBox ohne Sound Blaster (`sbtype=none`): Das Programm muss dann
+  ohne Ton mit dem Timer als Uhr spielen und sich normal beenden.
 * **js-dos** (DOSBox im Browser) haben wir ausprobiert. Dessen Emulator stürzte in unseren Tests
   schon an der DOS-Eingabeaufforderung ab, unabhängig vom Rustracker. Die DOS-Seite zeigt
   deshalb die Bilder aus der CI.
@@ -468,8 +495,10 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
 * Real-Mode-DOS ohne EMM386, QEMM oder Windows (siehe oben).
 * Etwa 10 MB Erweiterungsspeicher, also ein Rechner mit 16 MB.
 * Ohne HIMEM.SYS geht der Lader davon aus, dass der Speicher ab 1,1 MB frei ist, und erreicht
-  über das BIOS nur die ersten 16 MB.
-* Der Timer-Interrupt ist während der Wiedergabe gesperrt; die DOS-Uhr bleibt in dieser Zeit
-  stehen.
+  über das BIOS nur die ersten 16 MB. Heutige BIOSe beantworten diese alte Frage (INT 15h,
+  AH=88h) oft nicht mehr richtig; dort braucht es HIMEM.SYS oder HIMEMX.
+* Der Timer-Interrupt ist während der Wiedergabe gesperrt (ohne Ton gehört er dem Programm);
+  die DOS-Uhr bleibt in dieser Zeit stehen.
+* Ton nur mit einem Sound Blaster oder einer kompatiblen Karte, nicht über HD Audio.
 * Mandelbrot, Würfel, Voxel und See sind für einen Pentium 133 zu aufwendig; sie laufen, aber
   langsam.

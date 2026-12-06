@@ -358,9 +358,11 @@ impl Vis {
     }
 }
 
-/// Appends `v` with one decimal (two below 10), e.g. "42.5" or "0.35".
+/// Appends `v` with one decimal (two below 10, none from 1000), e.g. "42.5", "0.35" or "1250".
 fn fps_text(t: &mut TextBuf, v: f64) {
-    if v >= 10.0 {
+    if v >= 1000.0 {
+        t.num((v + 0.5) as u32, 1, 48); // a fast PC under DOS: keeps the columns apart
+    } else if v >= 10.0 {
         t.dec1(v);
     } else {
         let c = (v * 100.0 + 0.5) as u32;
@@ -453,5 +455,19 @@ mod tests {
         assert_eq!(text.lines().count(), 11);
         v.bench_stop();
         assert_eq!(v.bench_state(), BN_OFF);
+    }
+    /// Frame rates keep their columns apart, also above 1000 (a fast PC under DOS).
+    #[test]
+    fn frame_rates_fit_their_columns() {
+        for (v, want) in [
+            (0.354, "  0.35"),
+            (42.46, "  42.5"),
+            (999.94, " 999.9"),
+            (1249.6, "  1250"),
+        ] {
+            let mut t = TextBuf::new();
+            rate(&mut t, v, 6);
+            assert_eq!(&t.b[..t.n], want.as_bytes(), "{v}");
+        }
     }
 }
