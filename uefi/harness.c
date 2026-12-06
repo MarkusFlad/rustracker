@@ -8,8 +8,9 @@
  * HD Audio controller with a small codec (DAC 2 -> line out 3, like QEMU's hda-output):
  * PCI configuration space, registers, command rings and an output stream that "plays" its
  * buffer in real time, writes it to a WAV file and counts blocks that were played twice
- * without being refilled. The processor's MTRRs are a table: the program may take a free
- * one for the framebuffer and must give it back.
+ * without being refilled. The processor's MTRRs, its page attribute table and the page tables
+ * around the framebuffer are tables in memory: the program may make the framebuffer
+ * write-combining and must leave everything as it found it.
  *
  *   harness DIR [options]       DIR = root of the volume
  *     -p PATH     program's path on the volume, nodes separated by | (\EFI\BOOT\BOOTX64.EFI)
@@ -20,7 +21,9 @@
  *     -f N        pixel format 0 (RGB), 1 (BGR), 2 (bit masks) or 3 (Blt only)
  *     -s N        extra pixels per framebuffer line
  *     -t US       period of the firmware's timer (10000)
- *     -u          an MTRR already covers the framebuffer (no write-combining then)
+ *     -u          an MTRR already covers the framebuffer (uncached, as on the Haswell)
+ *     -P KIND     page tables around the framebuffer: 1g (one 1 GB page, default), 2m, 4k,
+ *                 bad (missing: the program must fall back to an MTRR)
  *     -a          HD Audio controller;  -w FILE: write what it plays as WAV
  *     -o FILE     the last picture as PPM
  *
@@ -302,7 +305,11 @@ void rt_copy32(uint32_t *dst, const uint32_t *src, size_t n) { while (n--) *dst+
 static uint64_t mtrr[20], mtrr0[20];
 static int mtrr_writes;
 static int uc_over_fb;
+static uint64_t pat = 0x0007040600070406ULL;   /* the processor's default */
+static const uint64_t pat0 = 0x0007040600070406ULL;
+static int pat_writes;
 uint64_t rt_rdmsr(uint32_t msr) {
+    if (msr == 0x277) return pat;
     if (msr == 0xFE) return 0x50A;
     if (msr == 0x2FF) return 0xC00;
     if (msr >= 0x200 && msr < 0x214) return mtrr[msr - 0x200];
@@ -311,7 +318,7 @@ uint64_t rt_rdmsr(uint32_t msr) {
 }
 void rt_cpuid(uint32_t leaf, uint32_t *out) {
     memset(out, 0, 16);
-    if (leaf == 1) out[3] = 1 << 12;             /* MTRR */
+    if (leaf == 1) out[3] = 1 << 12 | 1 << 16;   /* MTRR, PAT */
     if (leaf == 0x80000000) out[0] = 0x80000008;
     if (leaf == 0x80000008) out[0] = 48;         /* address bits (Linux addresses are high) */
 }
@@ -321,6 +328,98 @@ void rt_mtrr_write(uint32_t i, uint64_t base, uint64_t mask) {
     mtrr[2 * i + 1] = mask;
     mtrr_writes++;
 }
+/* page tables: the framebuffer's gigabyte in one 1 GB page, in 2 MB pages or (around the
+ * framebuffer) in 4 KB pages; everything else of the address space is missing */
+#define PT_ADDR 0x000FFFFFFFFFF000ULL
+static int pt_kind = 1;                 /* 1: 1 GB, 2: 2 MB, 3: 4 KB, 0: missing */
+static uint64_t *pml4, *tables[64], *copies[64];
+static int n_tables, pt_flushes, wc_full, wc_outside, map_errors;
+static uint64_t pt_fb, pt_bytes;
+static uint64_t *pt_page(void) {
+    uint64_t *p = aligned_alloc(4096, 4096);
+    memset(p, 0, 4096);
+    tables[n_tables] = p;
+    copies[n_tables++] = malloc(4096);
+    return p;
+}
+static int pt_pristine(void) {
+    for (int i = 0; i < n_tables; i++)
+        if (memcmp(tables[i], copies[i], 4096)) return 0;
+    return 1;
+}
+static void pt_build(uint64_t fb, uint64_t bytes) {
+    for (int i = 0; i < n_tables; i++) { free(tables[i]); free(copies[i]); }
+    n_tables = 0;
+    pt_fb = fb;
+    pt_bytes = bytes;
+    pml4 = pt_page();
+    if (pt_kind) {
+        uint64_t *pdpt = pt_page(), g = fb & ~((1ULL << 30) - 1);
+        pml4[(fb >> 39) & 511] = (uint64_t)(uintptr_t)pdpt | 3;
+        if (pt_kind == 1) pdpt[(fb >> 30) & 511] = g | 0x83;
+        else {
+            uint64_t *pd = pt_page();
+            pdpt[(fb >> 30) & 511] = (uint64_t)(uintptr_t)pd | 3;
+            for (int i = 0; i < 512; i++) pd[i] = (g + i * 0x200000ULL) | 0x83;
+            if (pt_kind == 3)
+                for (uint64_t c = fb & ~0x1FFFFFULL; c < fb + bytes; c += 0x200000) {
+                    uint64_t *pt = pt_page();
+                    for (int j = 0; j < 512; j++) pt[j] = (c + j * 4096ULL) | 3;
+                    pd[(c >> 21) & 511] = (uint64_t)(uintptr_t)pt | 3;
+                }
+        }
+    }
+    for (int i = 0; i < n_tables; i++) memcpy(copies[i], tables[i], 4096);
+}
+/* memory type of address va (PAT entry of its page), -1 if not mapped; *pa its address */
+static int pt_type(uint64_t va, uint64_t *pa) {
+    uint64_t e = pml4[(va >> 39) & 511];
+    if (!(e & 1)) return -1;
+    e = ((uint64_t *)(uintptr_t)(e & PT_ADDR))[(va >> 30) & 511];
+    if (!(e & 1)) return -1;
+    int idx;
+    if (e & 0x80) {
+        idx = (int)((e >> 12 & 1) << 2 | (e >> 4 & 1) << 1 | (e >> 3 & 1));
+        *pa = (e & 0x000FFFFFC0000000ULL) + (va & ((1ULL << 30) - 1));
+    } else {
+        e = ((uint64_t *)(uintptr_t)(e & PT_ADDR))[(va >> 21) & 511];
+        if (!(e & 1)) return -1;
+        if (e & 0x80) {
+            idx = (int)((e >> 12 & 1) << 2 | (e >> 4 & 1) << 1 | (e >> 3 & 1));
+            *pa = (e & 0x000FFFFFFFE00000ULL) + (va & 0x1FFFFF);
+        } else {
+            e = ((uint64_t *)(uintptr_t)(e & PT_ADDR))[(va >> 12) & 511];
+            if (!(e & 1)) return -1;
+            idx = (int)((e >> 7 & 1) << 2 | (e >> 4 & 1) << 1 | (e >> 3 & 1));
+            *pa = (e & PT_ADDR) + (va & 0xFFF);
+        }
+    }
+    return (int)(pat >> (idx * 8) & 0xFF);
+}
+/* after each TLB flush: is the whole framebuffer write-combining, nothing outside its 2 MB
+ * pages, and every address still mapped to itself? */
+static void pt_check(void) {
+    if (!pt_kind) return;
+    uint64_t pa, lo = pt_fb & ~0x1FFFFFULL, hi = (pt_fb + pt_bytes + 0x1FFFFF) & ~0x1FFFFFULL;
+    int all = 1;
+    for (uint64_t a = pt_fb; a < pt_fb + pt_bytes; a += 4096) {
+        if (pt_type(a, &pa) != 1) all = 0;
+        if (pa != a) map_errors++;
+    }
+    if (all) wc_full = 1;
+    uint64_t g = pt_fb & ~((1ULL << 30) - 1);
+    for (uint64_t a = g; a < g + (1ULL << 30); a += 0x200000) {
+        int t = pt_type(a + 0x1000, &pa);
+        if (t < 0 || pa != a + 0x1000) map_errors++;
+        else if (t == 1 && (a < lo || a >= hi)) wc_outside++;
+    }
+}
+uint64_t rt_read_cr3(void) { return (uint64_t)(uintptr_t)pml4; }
+uint64_t rt_read_cr4(void) { return 0x80; } /* global pages on, 4-level paging */
+void rt_write_pt(uint64_t *addr, uint64_t v) { *addr = v; }
+void rt_flush_tlb(void) { pt_flushes++; pt_check(); }
+void rt_pat_write(uint64_t v) { pat = v; pat_writes++; }
+
 static void mtrr_setup(void) {
     mtrr[0] = 0x06; mtrr[1] = 0xFF80000000ULL | 0x800;           /* 0..2 GB write-back */
     mtrr[2] = 0x80000006; mtrr[3] = 0xFFC0000000ULL | 0x800;     /* 2..3 GB write-back */
@@ -472,8 +571,11 @@ static STATUS EFIAPI gop_set(void *t, uint32_t m) {
     /* aligned to its size rounded up to a power of two, as an MTRR wants it */
     fb_alloc = 4096;
     while (fb_alloc < (uint64_t)cur_info.stride * cur_info.h * 4) fb_alloc <<= 1;
+    if (n_tables && !pt_pristine()) fail("page tables changed when the mode changes");
+    if (pat != pat0) fail("PAT changed when the mode changes");
     fb = aligned_alloc(fb_alloc, fb_alloc);
     memset(fb, 0, fb_alloc);
+    pt_build((uint64_t)(uintptr_t)fb, (uint64_t)cur_info.stride * cur_info.h * 4);
     mtrr_cover((uint64_t)(uintptr_t)fb, fb_alloc);
     gop_mode.mode = m;
     gop_mode.info = &cur_info;
@@ -663,7 +765,12 @@ static void report(STATUS status) {
         if (stale) fail("blocks were played twice without being refilled");
         if (running) fail("the stream still runs");
     } else printf("\n");
-    printf("[harness] %d MTRR writes\n", mtrr_writes);
+    printf("[harness] %d MTRR writes, %d PAT writes, %d TLB flushes, framebuffer %s write-combining\n", mtrr_writes, pat_writes, pt_flushes, wc_full ? "was" : "never");
+    if (strstr(console, "write-combining (page attributes") && !wc_full) fail("the framebuffer never became write-combining");
+    if (wc_outside) fail("pages outside the framebuffer became write-combining");
+    if (map_errors) fail("the page tables no longer map every address to itself");
+    if (!pt_pristine()) fail("the page tables are not as before");
+    if (pat != pat0) fail("the PAT is not as before");
     if (memcmp(mtrr, mtrr0, sizeof mtrr)) fail("the MTRRs are not as before");
     if (mtrr_writes && uc_over_fb) fail("an MTRR was set although another covers the framebuffer");
     if (wav) {
@@ -697,6 +804,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-o")) ppm = v, i++;
         else if (!strcmp(a, "-a")) hda_setup();
         else if (!strcmp(a, "-u")) uc_over_fb = 1;
+        else if (!strcmp(a, "-P")) {
+            pt_kind = !strcmp(v, "1g") ? 1 : !strcmp(v, "2m") ? 2 : !strcmp(v, "4k") ? 3 : 0;
+            i++;
+        }
         else if (!strcmp(a, "-w")) { wav = fopen(v, "wb"); fseek(wav, 44, SEEK_SET); i++; }
         else if (!strcmp(a, "-k")) {
             for (const char *s = v; *s && n_keys < 64;) {

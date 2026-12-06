@@ -704,6 +704,18 @@ Mandelbrot-Zoom mit knapp 19 ms pro Bild eher auf gut 50 als auf 38 Bilder pro S
 heutige Fassung rechnet die Spalte so. Der ungepufferte Framebuffer hat außerdem zum
 Write-Combining der heutigen Fassung geführt, ohne das Full HD nicht flüssig liefe.
 
+### Full HD, und noch einmal DOS
+
+Die heutige UEFI-Fassung zeichnet in 1920 × 1080 mit den Einstellungen des Browsers. Ihr erster
+Lauf auf dem Haswell kam auf einen Gesamtwert von 37,8. Gebremst hat fast nur das Kopieren in
+den Framebuffer, der noch ungepuffert war: bis zu 46 ms pro Bild, beim See 39 von 49 ms
+(Einzelheiten in [UEFI.md](UEFI.md#auf-dem-haswell)). Das Zeichnen selbst kostete bei Würfel,
+Voxel und See nur das 6- bis 8-fache von 320 × 200, obwohl es 32-mal so viele Pixel sind.
+
+Am selben Abend lief auch die DOS-Edition noch einmal, nachdem ihr gemeinsamer Teil mit der
+UEFI-Edition nach `dos/play.rs` umgezogen war: Gesamtwert 270,5 statt 270,4, jede Ansicht auf
+weniger als ein Prozent gleich. Die Aufteilung hat nichts gekostet.
+
 ---
 
 ## Anhang: die Messungen
@@ -988,6 +1000,62 @@ VOXEL          0.0   1.8   0.1   2.7   0.1  70.1
 LAKE           0.0   1.1   0.1   6.2   0.1  70.1
 DEMO SCENE     0.0   0.0   0.1   0.1   0.1  70.1
 CUBE DRAW: FACES   0.4  MANDELBROT   1.2  FILL   0.1
+```
+
+### Der Haswell unter UEFI in Full HD: 1920 × 1080, Framebuffer noch ungepuffert
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  1920 X 1080
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  73.7  36.7    13.6     54      -
+SPECTRUM 2D   84.5  38.4    11.8     10      -
+SPECTRUM 3D   43.0  39.7    23.3     37      -
+MANDELBROT    14.4  13.0    69.6     78   2.86
+CUBE          26.3  25.5    38.0     50   8.00
+VOXEL         28.6  22.2    34.9     42   2.53
+LAKE          20.6  19.5    48.6     50      -
+DEMO SCENE    69.8  53.8    14.3     39      -
+SCORE (GEOMETRIC MEAN OF FPS) 37.8
+
+UEFI DETAILS  CPU 3392 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   1.4   1.9  10.3   0.2  51.1
+SPECTRUM 2D    0.0   3.2   1.9   6.7   0.2  59.5
+SPECTRUM 3D    0.1   2.2   1.8  19.3   0.2  43.0
+MANDELBROT     0.0  22.2   1.6  45.8   0.2  14.4
+CUBE           0.1  10.7   1.7  25.5   0.2  26.3
+VOXEL          0.0  11.6   1.7  21.5   0.2  28.5
+LAKE           0.1   8.4   1.6  38.6   0.2  20.6
+DEMO SCENE     0.0   1.0   1.8  11.5   0.2  58.9
+CUBE DRAW: FACES   1.2  MANDELBROT   6.4  FILL   2.5
+```
+
+### Der Haswell unter DOS, nach der Aufteilung in `dos/dos.rs` und `dos/play.rs`
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE 460.9 455.6     2.2      3      -
+SPECTRUM 2D  486.6 480.8     2.1      3      -
+SPECTRUM 3D  392.3 390.3     2.5      4      -
+MANDELBROT    61.5  52.6    16.3      6   23.5
+CUBE         227.3 215.5     4.4      4  119.4
+VOXEL        198.1 191.6     5.0      5   43.7
+LAKE         233.3 231.8     4.3      4      -
+DEMO SCENE   504.2 494.5     2.0      2      -
+SCORE (GEOMETRIC MEAN OF FPS) 270.5
+
+DOS DETAILS  CPU 3392 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   0.2   0.1   1.8   0.2  70.1
+SPECTRUM 2D    0.0   0.1   0.1   1.8   0.2  70.1
+SPECTRUM 3D    0.0   0.6   0.1   1.9   0.2  70.1
+MANDELBROT     0.0  14.0   0.3   1.9   0.2  39.8
+CUBE           0.0   2.4   0.1   1.8   0.2  70.1
+VOXEL          0.0   3.0   0.1   1.9   0.2  70.1
+LAKE           0.0   2.2   0.1   1.9   0.2  70.1
+DEMO SCENE     0.0   0.1   0.1   1.8   0.2  70.1
+CUBE DRAW: FACES   0.7  MANDELBROT   1.5  FILL   0.2
 ```
 
 Die Grafiken in diesem Dokument erzeugt `python3 tools/bench_charts.py` aus den Messungen 1 bis 7.

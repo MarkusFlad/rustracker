@@ -14,8 +14,9 @@
 //!   if the firmware offers it (else the largest mode the renderer can fill), drawn at that
 //!   size; /G keeps the firmware's mode (a larger one is drawn at a half or a third and
 //!   enlarged), /L draws 320 x 200 as in DOS and enlarges it. Only the pixels that changed
-//!   since the last frame are written, and a free MTRR makes the framebuffer write-combining
-//!   while the program runs. Without a usable framebuffer the GOP's Blt function copies.
+//!   since the last frame are written, and the framebuffer is write-combining while the
+//!   program runs (page attributes, or else a free MTRR). Without a usable framebuffer the
+//!   GOP's Blt function copies.
 //! * Keyboard: the firmware's text input; the keys are translated to the set-1 codes of the
 //!   DOS edition (for the + and - keys on US and German layouts alike).
 //! * Files: the song, RTRACK.CFG (options) next to the program; RTRACK.LOG (the messages)
@@ -44,6 +45,11 @@ extern "C" {
     fn rt_cpuid(leaf: u32, out: *mut u32);
     fn rt_mtrr_write(index: u32, base: u64, mask: u64);
     fn rt_copy32(dst: usize, src: usize, n: usize);
+    fn rt_read_cr3() -> u64;
+    fn rt_read_cr4() -> u64;
+    fn rt_write_pt(addr: usize, value: u64);
+    fn rt_flush_tlb();
+    fn rt_pat_write(value: u64);
 }
 
 #[path = "../dos/hda.rs"]
@@ -312,6 +318,7 @@ static mut HUNG: bool = false;
 // options
 static mut KEEP_MODE: bool = false; // /G
 static mut LOW_RES: bool = false; // /L: 320 x 200 as in DOS
+static mut NO_WC: bool = false; // /U: leave the framebuffer uncached
 static mut POWER_OFF: bool = false; // /O: switch the PC off at the end (automatic tests)
 static mut SHELL: bool = false; // started from the UEFI shell (with a command line)
 static mut HELP: bool = false;
@@ -344,6 +351,30 @@ static mut NEXT_FRAME: f64 = 0.0;
 /// The variable MTRR that makes the framebuffer write-combining (-1: none), and what it held.
 static mut MTRR_SLOT: i32 = -1;
 static mut MTRR_OLD: [u64; 2] = [0; 2];
+/// The page attribute table before the program changed entry [`PAT_WC`] (if `PAT_SET`).
+static mut PAT_OLD: u64 = 0;
+static mut PAT_SET: bool = false;
+/// Page table entries the program changed: address and old value, in the order of change.
+static mut PT_SAVE: [u64; 2 * PT_SAVE_N] = [0; 2 * PT_SAVE_N];
+static mut PT_N: usize = 0;
+/// Most page table entries the program may change (64 MB of framebuffer in 4 KB pages).
+const PT_SAVE_N: usize = 16 * 1024 + 64;
+/// Page attribute table entry for write-combining: number 5 (PAT bit and PWT set in a page
+/// table entry), write-through by default, which firmware leaves unused.
+const PAT_WC: u64 = 5;
+const PAT_MSR: u32 = 0x277;
+// page table entries: physical address, present, write-through, cache disable, large page,
+// the PAT bit in 4 KB and in 2 MB / 1 GB entries
+const PT_ADDR: u64 = 0x000F_FFFF_FFFF_F000;
+const PT_ADDR_1G: u64 = 0x000F_FFFF_C000_0000;
+const PG_P: u64 = 1;
+const PG_PWT: u64 = 8;
+const PG_PCD: u64 = 16;
+const PG_PS: u64 = 0x80;
+const PG_PAT_4K: u64 = 0x80;
+const PG_PAT_BIG: u64 = 0x1000;
+const PG_NX: u64 = 0x8000_0000_0000_0000;
+const MB2: u64 = 0x20_0000;
 
 /// Largest enlargement of the picture.
 const MAX_SCALE: usize = 8;
@@ -819,7 +850,7 @@ unsafe fn options_from_ucs2(p: usize, n: usize) {
 }
 
 /// Reads the options of `n` bytes from `p`: /B benchmark, /G keep the screen mode, /L 320 x
-/// 200, /N no sound, /? help; for automatic tests /T<n> (quit after n s), /B<n> (benchmark with n s
+/// 200, /N no sound, /U framebuffer uncached, /? help; for automatic tests /T<n> (quit after n s), /B<n> (benchmark with n s
 /// per scene, then quit) and /O (switch off at the end). Another word is the song; on the
 /// shell's command line (`cmd`) the first word is the program itself.
 unsafe fn parse_options(p: usize, n: usize, cmd: bool) {
@@ -858,6 +889,8 @@ unsafe fn parse_options(p: usize, n: usize, cmd: bool) {
                 KEEP_MODE = true; // G
             } else if o == 76 {
                 LOW_RES = true; // L
+            } else if o == 85 {
+                NO_WC = true; // U
             } else if o == 79 {
                 POWER_OFF = true; // O
             } else {
@@ -920,6 +953,7 @@ unsafe fn help() {
     log(b"  /G  keep the firmware's screen mode (often the screen's own resolution)\r\n");
     log(b"  /L  320 x 200 as in the DOS edition, enlarged\r\n");
     log(b"  /N  no sound (the processor's time stamp counter runs the clock)\r\n");
+    log(b"  /U  leave the framebuffer uncached (no write-combining)\r\n");
     log(b"  /?  this help\r\n");
 }
 
@@ -1063,15 +1097,196 @@ unsafe fn choose_mode() -> u32 {
     best
 }
 
-/// Makes the framebuffer write-combining with a free variable MTRR of the processor, so that
-/// writes to it are collected into bursts instead of going out one by one: the firmware
-/// leaves it uncached, where a Full HD frame (8 MB) takes some 60 ms. The range must be a
-/// power of two aligned to its size, and no other MTRR may cover it. [`screen_done`] puts the
-/// MTRR back.
+/// Makes the framebuffer write-combining, so that writes to it are collected into bursts
+/// instead of going out one by one: the firmware leaves it uncached, where a Full HD frame
+/// (8 MB) took 46 ms on the Haswell. First through the page attributes ([`framebuffer_wc_pat`]),
+/// as operating systems do, else with a free MTRR ([`framebuffer_wc_mtrr`]).
 unsafe fn framebuffer_wc() {
     if FB == 0 {
         return;
     }
+    if NO_WC {
+        log(b"Framebuffer uncached (/U).\r\n");
+        return;
+    }
+    let why = framebuffer_wc_pat();
+    if why == 0 {
+        log(b"Framebuffer write-combining (page attributes, ");
+        let bytes = (STRIDE * SCR_H as usize * 4) as u64;
+        log_dec(((bytes + MB2 - 1) / MB2 * 2) as u32);
+        log(b" MB)\r\n");
+        return;
+    }
+    log(b"Page attributes not changed (");
+    if why == 1 {
+        log(b"no PAT");
+    } else if why == 2 {
+        log(b"5-level paging");
+    } else if why == 3 {
+        log(b"framebuffer over 64 MB");
+    } else {
+        log(b"page tables as not expected");
+    }
+    log(b").\r\n");
+    framebuffer_wc_mtrr();
+}
+
+/// Write-combining through the page attributes. The page attribute table (PAT) of the
+/// processor gives each page one of eight memory types, chosen by three bits of its page table
+/// entry; write-combining there wins over uncached in the MTRRs. Entry [`PAT_WC`] of the table
+/// becomes write-combining, and the page table entries of the framebuffer (rounded to 2 MB,
+/// which stays inside its memory window) point to it. A 1 GB page around it is first split into
+/// 2 MB pages with the same attributes, so that the registers of other devices in the same
+/// gigabyte stay uncached. Every change is remembered; [`wc_undo`] reverses them.
+///
+/// # Returns
+/// 0 if done, else why not: 1 no PAT, 2 five-level paging, 3 framebuffer too large, 4 page
+/// tables as not expected (or no memory).
+unsafe fn framebuffer_wc_pat() -> u32 {
+    let mut r = [0u32; 4];
+    rt_cpuid(1, &raw mut r[0]);
+    if r[3] & (1 << 16) == 0 {
+        return 1;
+    }
+    if rt_read_cr4() & (1 << 12) != 0 {
+        return 2;
+    }
+    let start = FB_BASE - FB_BASE % MB2;
+    let end = FB_BASE + (STRIDE * SCR_H as usize * 4) as u64;
+    if end - start > 32 * MB2 {
+        return 3;
+    }
+    let root = rt_read_cr3() & PT_ADDR;
+    if !pt_mapped(root, start, end) {
+        return 4;
+    }
+    PAT_OLD = rt_rdmsr(PAT_MSR);
+    let shift = PAT_WC * 8;
+    rt_pat_write(PAT_OLD - (PAT_OLD & (0xFF << shift)) + (1 << shift));
+    PAT_SET = true;
+    let mut c = start;
+    while c < end {
+        let v4 = *(((root + ((c >> 39) & 511) * 8) as usize) as *const u64);
+        if v4 & PG_P == 0 {
+            wc_undo();
+            return 4;
+        }
+        let e3 = ((v4 & PT_ADDR) + ((c >> 30) & 511) * 8) as usize;
+        let mut v3 = *(e3 as *const u64);
+        if v3 & PG_P == 0 {
+            wc_undo();
+            return 4;
+        }
+        if v3 & PG_PS != 0 {
+            // a 1 GB page: 512 pages of 2 MB with its attributes (bit 7 stays the large page
+            // bit, bit 12 the PAT bit) in a new table
+            let pd = alloc_low(4096) as u64;
+            if pd == 0 {
+                wc_undo();
+                return 4;
+            }
+            let base = v3 & PT_ADDR_1G;
+            let flags = v3 - base;
+            let mut i = 0;
+            while i < 512 {
+                *((pd + i * 8) as usize as *mut u64) = flags + base + i * MB2;
+                i += 1;
+            }
+            let link = pd | (v3 & (PG_P | 2 | 4 | 0x20)) | (v3 & PG_NX);
+            if !pt_set(e3, link) {
+                wc_undo();
+                return 4;
+            }
+            v3 = link;
+        }
+        let e2 = ((v3 & PT_ADDR) + ((c >> 21) & 511) * 8) as usize;
+        let v2 = *(e2 as *const u64);
+        if v2 & PG_P == 0 {
+            wc_undo();
+            return 4;
+        }
+        if v2 & PG_PS != 0 {
+            if !pt_set(e2, wc_entry(v2, PG_PAT_BIG)) {
+                wc_undo();
+                return 4;
+            }
+        } else {
+            let pt = v2 & PT_ADDR;
+            let mut i = 0;
+            while i < 512 {
+                let e1 = (pt + i * 8) as usize;
+                let v1 = *(e1 as *const u64);
+                if v1 & PG_P != 0 && !pt_set(e1, wc_entry(v1, PG_PAT_4K)) {
+                    wc_undo();
+                    return 4;
+                }
+                i += 1;
+            }
+        }
+        c += MB2;
+    }
+    rt_flush_tlb();
+    0
+}
+
+/// True if the page tables from `root` map every 2 MB from `start` to `end` (all levels down
+/// to a 1 GB or 2 MB page or a table of 4 KB pages present).
+unsafe fn pt_mapped(root: u64, start: u64, end: u64) -> bool {
+    let mut c = start;
+    while c < end {
+        let v4 = *(((root + ((c >> 39) & 511) * 8) as usize) as *const u64);
+        if v4 & PG_P == 0 {
+            return false;
+        }
+        let v3 = *((((v4 & PT_ADDR) + ((c >> 30) & 511) * 8) as usize) as *const u64);
+        if v3 & PG_P == 0 {
+            return false;
+        }
+        if v3 & PG_PS == 0 {
+            let v2 = *((((v3 & PT_ADDR) + ((c >> 21) & 511) * 8) as usize) as *const u64);
+            if v2 & PG_P == 0 {
+                return false;
+            }
+        }
+        c += MB2;
+    }
+    true
+}
+
+/// Page table entry `e` pointing to PAT entry [`PAT_WC`] (PAT bit `pat`, PWT, no PCD).
+fn wc_entry(e: u64, pat: u64) -> u64 {
+    (e - (e & (PG_PWT | PG_PCD | pat))) | PG_PWT | pat
+}
+
+/// Writes page table entry `addr` and remembers its old value; false if the list is full.
+unsafe fn pt_set(addr: usize, v: u64) -> bool {
+    if PT_N >= PT_SAVE_N {
+        return false;
+    }
+    PT_SAVE[2 * PT_N] = addr as u64;
+    PT_SAVE[2 * PT_N + 1] = *(addr as *const u64);
+    PT_N += 1;
+    rt_write_pt(addr, v);
+    true
+}
+
+/// Puts the page table entries and the page attribute table back as they were.
+unsafe fn wc_undo() {
+    while PT_N > 0 {
+        PT_N -= 1;
+        rt_write_pt(PT_SAVE[2 * PT_N] as usize, PT_SAVE[2 * PT_N + 1]);
+    }
+    rt_flush_tlb();
+    if PAT_SET {
+        rt_pat_write(PAT_OLD);
+        PAT_SET = false;
+    }
+}
+
+/// The second way to write-combining: a free variable MTRR of the processor. The range must
+/// be a power of two aligned to its size, and no other MTRR may cover it (overlapping MTRRs of
+/// type uncached and write-combining make it uncached). [`screen_done`] puts the MTRR back.
+unsafe fn framebuffer_wc_mtrr() {
     let mut r = [0u32; 4];
     rt_cpuid(1, &raw mut r[0]);
     let cap = if r[3] & (1 << 12) != 0 {
@@ -1119,6 +1334,8 @@ unsafe fn framebuffer_wc() {
                 } else {
                     log(b"Framebuffer uncached (MTRR ");
                     log_dec(i);
+                    log(b" of type ");
+                    log_dec((b & 0xFF) as u32);
                     log(b" covers it).\r\n");
                 }
                 return;
@@ -1140,8 +1357,10 @@ unsafe fn framebuffer_wc() {
     log(b" MB)\r\n");
 }
 
-/// Gives the firmware its MTRR and screen mode back and clears the text console.
+/// Gives the firmware its page attributes, MTRR and screen mode back and clears the text
+/// console.
 unsafe fn screen_done() {
+    wc_undo();
     if MTRR_SLOT >= 0 {
         rt_mtrr_write(MTRR_SLOT as u32, MTRR_OLD[0], MTRR_OLD[1]);
         MTRR_SLOT = -1;

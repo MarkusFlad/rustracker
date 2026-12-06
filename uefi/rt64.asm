@@ -2,7 +2,8 @@
 ; UEFI uses (arguments in rcx, rdx, r8, r9; result in rax or xmm0; rbx, rdi and rsi are
 ; saved by the callee): the memory functions the compiler calls, port I/O, memory accesses
 ; the compiler must not optimise away (device registers), the time stamp counter, CPUID,
-; model-specific registers and the MTRR for the framebuffer, and copying into it.
+; model-specific registers, page tables, the PAT and the MTRR for the framebuffer, and
+; copying into it.
 ; The Linux test harness (uefi/harness.c) provides the same functions in C.
 bits 64
 default rel
@@ -12,6 +13,7 @@ global memcpy, memmove, memset, memcmp, bcmp
 global inb, outb, inl, outl
 global peek8, peek16, peek32, poke8, poke16, poke32
 global rt_tsc, rt_rdmsr, rt_cpuid, rt_mtrr_write, rt_copy32, __chkstk
+global rt_read_cr3, rt_read_cr4, rt_write_pt, rt_flush_tlb, rt_pat_write
 
 memcpy:                         ; (dst, src, n) -> dst
     mov rax, rcx
@@ -191,6 +193,68 @@ rt_mtrr_write:
     pop rdx
     mov ecx, 0x2FF              ; MTRRs back on
     wrmsr
+    mov cr0, rbx
+    popfq
+    pop rbx
+    ret
+
+rt_read_cr3:                    ; () -> the page table root (and its flags)
+    mov rax, cr3
+    ret
+
+rt_read_cr4:
+    mov rax, cr4
+    ret
+
+; (address, value): writes a page table entry, also where the firmware keeps the page tables
+; write-protected (CR0.WP off for this one store)
+rt_write_pt:
+    pushfq
+    cli
+    mov rax, cr0
+    mov r8, rax
+    and rax, ~0x10000
+    mov cr0, rax
+    mov [rcx], rdx
+    mov cr0, r8
+    popfq
+    ret
+
+; forgets all translations, also global ones (CR4.PGE off and on again)
+rt_flush_tlb:
+    mov rax, cr4
+    test eax, 0x80
+    jz .reload
+    mov rdx, rax
+    and rdx, ~0x80
+    mov cr4, rdx
+    mov cr4, rax
+.reload:
+    mov rax, cr3
+    mov cr3, rax
+    ret
+
+; (value): writes the page attribute table (IA32_PAT) with the caches off and flushed, as
+; for the MTRRs
+rt_pat_write:
+    push rbx
+    pushfq
+    cli
+    mov r9, rcx
+    mov rax, cr0
+    mov rbx, rax
+    or rax, 0x40000000
+    and rax, ~0x20000000
+    mov cr0, rax
+    wbinvd
+    mov ecx, 0x277
+    mov rax, r9
+    mov rdx, r9
+    shr rdx, 32
+    wrmsr
+    wbinvd
+    mov rax, cr3
+    mov cr3, rax
     mov cr0, rbx
     popfq
     pop rbx

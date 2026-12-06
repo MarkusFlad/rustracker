@@ -169,19 +169,40 @@ Bildschirms um (Bytes R, G, B oder B, G, R), vergrößert sie, falls nötig, und
 den Framebuffer (Spalte VGA).
 
 **Write-Combining.** Die Firmware lässt den Framebuffer ungepuffert: Jeder Schreibzugriff geht
-einzeln über den Bus. Auf dem Haswell dauerte so ein Megabyte 8,2 ms; ein Full-HD-Bild (8 MB)
-bräuchte über 60 ms. Mit Write-Combining sammelt der Prozessor die Schreibzugriffe in
-Puffern und schickt sie als ganze Bursts. Betriebssysteme stellen das für den Framebuffer
-selbst ein; unter UEFI macht es das Programm, über die MTRR des Prozessors (Memory Type Range
-Registers). Ein variables MTRR beschreibt einen Speicherbereich, dessen Größe eine Zweierpotenz
-ist und der auf diese Größe ausgerichtet sein muss, und gibt ihm einen Speichertyp.
-`framebuffer_wc` sucht ein freies MTRR, prüft, dass kein anderes den Bereich schon abdeckt
-(zwei überlappende MTRR mit Typ ungepuffert und Write-Combining ergeben ungepuffert), und
-setzt den Bereich auf Write-Combining: bei 1920 × 1080 die 8 MB ab dem Anfang des Framebuffers.
-Die Schreibroutine `rt_mtrr_write` hält sich an das Rezept aus Intels Handbuch: Interrupts aus,
-Caches aus und geleert, MTRR aus, schreiben, wieder leeren, MTRR und Caches an. Am Ende gibt
-`screen_done` dem MTRR seinen alten Wert zurück. Geht es nicht (kein freies MTRR, falsche
-Ausrichtung), steht der Grund in den Meldungen, und das Bild bleibt ungepuffert.
+einzeln über den Bus. Auf dem Haswell kostete so ein Full-HD-Bild (8 MB) 46 ms. Mit
+Write-Combining sammelt der Prozessor die Schreibzugriffe in Puffern und schickt sie als ganze
+Bursts. Welche Art von Speicher ein Bereich ist, legen zwei Mechanismen des Prozessors fest, die
+zusammenwirken: die MTRR (Memory Type Range Registers), die physische Adressbereiche
+beschreiben, und die Seitenattribute in den Seitentabellen, die über eine Tabelle von acht
+Einträgen (PAT, Page Attribute Table) ebenfalls einen Speichertyp wählen. Ungepuffert in den
+MTRR und Write-Combining in den Seitenattributen ergibt Write-Combining; so machen es die
+Betriebssysteme. Die UEFI-Schicht versucht es auf beiden Wegen, in dieser Reihenfolge:
+
+1. **Seitenattribute** (`framebuffer_wc_pat`). Eintrag 5 der PAT, ab Werk „write-through“ und von
+   der Firmware nicht benutzt, wird Write-Combining. Dann sucht das Programm in den
+   Seitentabellen der Firmware (ab CR3) die Einträge, die den Framebuffer abbilden, und lässt sie
+   auf Eintrag 5 zeigen. Viele Firmwares bilden den Speicher mit 1-GB-Seiten ab; im selben
+   Gigabyte liegen aber auch die Register anderer Geräte, etwa des HD-Audio-Controllers, und die
+   müssen ungepuffert bleiben. Eine 1-GB-Seite teilt das Programm deshalb erst in 512 Seiten von
+   2 MB mit denselben Attributen auf und ändert nur die, die den Framebuffer enthalten. Auf 2 MB
+   aufgerundet bleibt das im Speicherfenster der Grafik, denn das ist mindestens so groß und so
+   ausgerichtet. Liegen dort Seiten von 4 KB, ändert es diese. Vorher prüft es, ob alle Ebenen der
+   Tabellen da sind, und merkt sich jeden alten Eintrag. Einträge schreibt `rt_write_pt` mit
+   kurz abgeschaltetem Schreibschutz (CR0.WP), falls die Firmware ihre Tabellen schützt; danach
+   leert `rt_flush_tlb` den Übersetzungspuffer. Die PAT schreibt `rt_pat_write` mit
+   abgeschalteten und geleerten Caches, wie es Intels Handbuch verlangt.
+2. **MTRR** (`framebuffer_wc_mtrr`), falls die Seitentabellen anders aussehen als erwartet. Ein
+   variables MTRR beschreibt einen Bereich, dessen Größe eine Zweierpotenz ist und der auf diese
+   Größe ausgerichtet sein muss. Das Programm sucht ein freies, prüft, dass kein anderes den
+   Bereich schon abdeckt (überlappende MTRR mit „ungepuffert“ ergeben ungepuffert), und setzt
+   den Bereich auf Write-Combining, bei 1920 × 1080 die 8 MB ab dem Anfang des Framebuffers.
+
+Der erste Full-HD-Lauf auf dem Haswell hatte nur den zweiten Weg, und der scheiterte: MTRR 0
+der Firmware deckt den Framebuffer schon ab. Deshalb kam der erste Weg dazu.
+
+Am Ende gibt `screen_done` alles zurück: Seitentabellen, PAT und MTRR, jeweils mit den alten
+Werten. Mit `/U` lässt das Programm den Framebuffer ungepuffert, falls ein PC mit den
+geänderten Seitentabellen Ärger macht.
 
 Auch das Schreiben selbst ist bedacht: Eine einfache Kopierschleife verwandelt der Compiler in
 `memcpy`, und das kopiert mit `rep movsb`, in ungepufferten Speicher Byte für Byte. `rt_copy32`
@@ -219,9 +240,12 @@ zweifach.
 Rust-Code zusätzlich für Linux und verbindet ihn mit einem C-Programm, das die Firmware spielt:
 Speicher, Prioritätsstufen, ein Timer-Event über ein Signal (standardmäßig alle 10 ms wie
 OVMF, mit `-t 55000` so selten wie auf dem Haswell), `Stall`, Textkonsole, GOP mit beliebigen
-Modi und Framebuffer oder nur `Blt`, Gerätepfad, ein Dateisystem auf einem Linux-Ordner und die
-MTRR als Tabelle, aus der sich das Programm ein freies nehmen darf und die es am Ende so
-zurücklassen muss, wie es sie vorgefunden hat. Tasten kommen nach Fahrplan. Mit `-a` gibt es zusätzlich
+Modi und Framebuffer oder nur `Blt`, Gerätepfad, ein Dateisystem auf einem Linux-Ordner, die
+MTRR und die PAT als Tabellen und Seitentabellen um den Framebuffer (`-P`: mit einer 1-GB-Seite,
+mit 2-MB- oder 4-KB-Seiten, oder fehlend). Nach jedem Leeren des Übersetzungspuffers prüft er,
+ob der ganze Framebuffer Write-Combining hat, nichts außerhalb seiner 2-MB-Seiten, und ob jede
+Adresse noch auf sich selbst abgebildet ist; am Ende, ob alles wieder so ist wie vorher. Mit
+`-u` deckt wie auf dem Haswell ein MTRR den Framebuffer schon ab. Tasten kommen nach Fahrplan. Mit `-a` gibt es zusätzlich
 einen HD-Audio-Controller mit Konfigurationsraum, Registern, Befehlsringen und einem kleinen
 Codec (DAC 2 an Line-Out 3, wie QEMUs `hda-output`). Sein Ausgabestrom „spielt“ den Puffer in
 Echtzeit ab, schreibt ihn auf Wunsch als WAV und zählt Blöcke, die zweimal unverändert
@@ -265,17 +289,39 @@ schnell, weil die Kopie praktisch wegfällt. Mandelbrot-Zoom und See dagegen bre
 Framebuffer, den die Firmware ungepuffert lässt: 8,2 ms für ein vollständig geändertes Bild
 (1 MB). Der Vergleich im Einzelnen steht in [PENTIUM.md](PENTIUM.md#derselbe-haswell-unter-uefi).
 Aus diesem Lauf stammen die acht Blöcke, das Nachsehen aus der Hauptschleife und das
-Write-Combining der heutigen Fassung; die Full-HD-Fassung selbst ist auf dem Haswell noch nicht
-gelaufen.
+Write-Combining der heutigen Fassung.
+
+Die zweite Fassung, in Full HD, lief dort ebenfalls auf Anhieb, mit Ton und im Modus
+1920 × 1080 (Modus 4 von 5). Das Write-Combining über ein MTRR scheiterte aber
+(`Framebuffer uncached (MTRR 0 covers it)`), und so hing fast alles am Kopieren:
+
+| Ansicht | Bilder/s | Zeichnen | Vergleich | Kopieren |
+|---|---|---|---|---|
+| Oszilloskop | 73,7 | 1,4 ms | 1,9 ms | 10,3 ms |
+| Spektrum 2D | 84,5 | 3,2 ms | 1,9 ms | 6,7 ms |
+| Spektrum 3D | 43,0 | 2,2 ms | 1,8 ms | 19,3 ms |
+| Mandelbrot | 14,4 | 22,2 ms | 1,6 ms | 45,8 ms |
+| Würfel | 26,3 | 10,7 ms | 1,7 ms | 25,5 ms |
+| Voxel | 28,6 | 11,6 ms | 1,7 ms | 21,5 ms |
+| See | 20,6 | 8,4 ms | 1,6 ms | 38,6 ms |
+| Demoszene | 69,8 | 1,0 ms | 1,8 ms | 11,5 ms |
+
+Gesamtwert 37,8. Ein vollständig geändertes Bild (8 MB) brauchte 45,8 ms, rund 180 MB/s; die
+8-Byte-Schreibzugriffe von `rt_copy32` sind damit knapp anderthalbmal so schnell wie die
+4-Byte-Zugriffe der ersten Fassung (125 MB/s), aber ungepuffert bleibt es langsam. Das Zeichnen
+selbst wächst bei Würfel, Voxel und See mit dem 32-fachen an Pixeln nur auf das 6- bis 8-fache
+(Würfel 10,7 statt 1,6 ms, See 8,4 statt 1,1 ms): Vieles im Renderer hängt an Spalten, Linien und Flächen, nicht an
+jedem Pixel, und der Mandelbrot-Zoom hat ein festes Rechenbudget pro Bild. Wenn das
+Write-Combining über die Seitenattribute greift, sollte das Kopieren auf wenige Millisekunden
+schrumpfen; dann blieben Zeichnen und Vergleich, und die meisten Ansichten kämen auf die vollen
+70 Bilder pro Sekunde. Gemessen ist das noch nicht.
 
 ## Grenzen
 
-* Write-Combining braucht ein freies MTRR und einen Framebuffer, der auf die nächste
-  Zweierpotenz über seiner Größe ausgerichtet ist. Sonst bleibt er ungepuffert, und Full HD wird
-  langsam. Das MTRR deckt diese ganze Zweierpotenz ab, also auch ein Stück Grafikspeicher hinter
-  dem sichtbaren Bild.
-* Bei einem Absturz bleibt das MTRR bis zum nächsten Neustart auf Write-Combining. Für den
-  Framebuffer schadet das nicht.
+* Write-Combining verändert Seitentabellen und PAT der Firmware (oder ein MTRR). Das Programm
+  gibt alles am Ende zurück; bei einem Absturz bleibt es bis zum nächsten Neustart so. Für den
+  Framebuffer schadet das nicht, und `/U` lässt es ganz weg. Fünfstufige Seitentabellen und
+  Framebuffer über 64 MB übergeht der erste Weg.
 * Secure Boot muss ausgeschaltet sein; das Programm ist nicht signiert.
 * Stürzt das Programm ab, zeigt die Firmware ihre eigene Meldung und bleibt stehen. Anders als
   unter DOS hält dann niemand den HD-Audio-Strom an, und er wiederholt seinen Puffer.

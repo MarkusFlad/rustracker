@@ -34,6 +34,10 @@ Options:  /B   benchmark: every view for 15 s, then a table of frames per
           /L   320 x 200 as in the DOS edition, in the smallest mode of at
                least 640 x 400 (usually 640 x 480), enlarged
           /N   no sound: the processor's time stamp counter runs the clock
+          /U   leave the framebuffer uncached: the program normally makes it
+               write-combining (through the page tables, or else an MTRR) and
+               puts everything back at the end; /U skips that in case a PC
+               does not like it
           /?   help
 
 Keys:     Esc        quit
@@ -60,11 +64,11 @@ Requirements
     speakers), 44.1 or 48 kHz. Without it the program plays silently.
   * Secure Boot off.
 
-The first version (320 x 200 only) was tested on a Core i7-4770 (Haswell,
-2013) with a Gigabyte board, started from the "UEFI:" entry of its boot menu:
-it played over HD Audio (Realtek ALC898) and drew every view but the
-Mandelbrot zoom at the full 70 frames per second. The Full HD version has not
-yet run on real hardware. The project's CI runs it in QEMU with the OVMF
+Tested on a Core i7-4770 (Haswell, 2013) with a Gigabyte board, started from
+the "UEFI:" entry of its boot menu: it plays over HD Audio (Realtek ALC898),
+in 1920 x 1080. There the firmware covers the framebuffer with an MTRR of its
+own, which kept it uncached in the first Full HD run; write-combining through
+the page tables came after that and has not been measured there yet. The project's CI runs it in QEMU with the OVMF
 firmware and an emulated HD Audio controller, and with a test program on Linux
 that plays the firmware.
 

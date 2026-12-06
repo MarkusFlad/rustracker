@@ -246,16 +246,21 @@ jobs:
       - name: Harness without sound, Full HD, every view by key (6 s)
         run: |
           uefi/out/harness vol -c 'x.efi /T6' -k '1000:v,2000:v,3000:v,4000:v,5000:3' -o uefi-site/harness-hd.ppm
-      - name: Harness with HD Audio, volume and pause, firmware timer 18 times per second (8 s)
-        # fails if a block of the stream plays twice without being refilled
+      - name: Harness like the Haswell, HD Audio, timer 18 times per second, MTRR over the framebuffer (8 s)
+        # fails if a block of the stream plays twice without being refilled, or if the
+        # framebuffer does not become write-combining through the page attributes
         run: |
-          uefi/out/harness vol -c 'x.efi /T8' -a -t 55000 -w uefi-site/harness.wav -k '2000:+,3000:-,4000: ,5000: '
+          uefi/out/harness vol -c 'x.efi /T8' -a -t 55000 -u -P 1g -w uefi-site/harness.wav -k '2000:+,3000:-,4000: ,5000: '
       - name: Harness, 320 x 200 (/L) with HD Audio, Blt only
         run: |
           uefi/out/harness vol -c 'x.efi /T4 /L' -a -f 3
-      - name: Harness, 4K screen kept (/G), an MTRR already covers the framebuffer
+      - name: Harness, 4K screen kept (/G), page tables in 2 MB pages
         run: |
-          uefi/out/harness vol -m 3840x2160,1280x720 -c 'x.efi /T3 /G' -u
+          uefi/out/harness vol -m 3840x2160,1280x720 -c 'x.efi /T3 /G' -u -P 2m
+      - name: Harness, page tables in 4 KB pages, and missing ones (then a free MTRR)
+        run: |
+          uefi/out/harness vol -c 'x.efi /T3' -u -P 4k
+          uefi/out/harness vol -c 'x.efi /T3' -P bad
       - name: Harness, benchmark with 1 s per scene
         run: |
           uefi/out/harness vol -c 'x.efi /B1' -a
