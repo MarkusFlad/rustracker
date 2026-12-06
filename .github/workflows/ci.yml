@@ -243,16 +243,19 @@ jobs:
           uefi/build.sh harness
           mkdir -p vol/EFI/BOOT uefi-site
           cp uefi/out/BOOTX64.EFI uefi/out/NEON.MOD vol/EFI/BOOT/
-      - name: Harness without sound, every view by key (6 s)
+      - name: Harness without sound, Full HD, every view by key (6 s)
         run: |
-          uefi/out/harness vol -c 'x.efi /T6' -k '1000:v,2000:v,3000:v,4000:v,5000:3' -o uefi-site/harness-cube.ppm
-      - name: Harness with HD Audio, volume and pause (8 s)
+          uefi/out/harness vol -c 'x.efi /T6' -k '1000:v,2000:v,3000:v,4000:v,5000:3' -o uefi-site/harness-hd.ppm
+      - name: Harness with HD Audio, volume and pause, firmware timer 18 times per second (8 s)
         # fails if a block of the stream plays twice without being refilled
         run: |
-          uefi/out/harness vol -c 'x.efi /T8' -a -w uefi-site/harness.wav -k '2000:+,3000:-,4000: ,5000: '
-      - name: Harness with HD Audio, Blt only, slow firmware timer (30 ms)
+          uefi/out/harness vol -c 'x.efi /T8' -a -t 55000 -w uefi-site/harness.wav -k '2000:+,3000:-,4000: ,5000: '
+      - name: Harness, 320 x 200 (/L) with HD Audio, Blt only
         run: |
-          uefi/out/harness vol -c 'x.efi /T4' -a -f 3 -t 30000
+          uefi/out/harness vol -c 'x.efi /T4 /L' -a -f 3
+      - name: Harness, 4K screen kept (/G), an MTRR already covers the framebuffer
+        run: |
+          uefi/out/harness vol -m 3840x2160,1280x720 -c 'x.efi /T3 /G' -u
       - name: Harness, benchmark with 1 s per scene
         run: |
           uefi/out/harness vol -c 'x.efi /B1' -a
@@ -270,14 +273,14 @@ jobs:
           python3 - <<'PY'
           import glob
           from PIL import Image
-          Image.open('uefi-site/harness-cube.ppm').save('uefi-site/uefi-harness.png')
+          Image.open('uefi-site/harness-hd.ppm').save('uefi-site/uefi-harness.png')
           # the QEMU screenshot with the most colours: the program at work
           shots = sorted(glob.glob('uefi/out/qemu/screen-*.png'))
           if shots:
               best = max(shots, key=lambda f: len(Image.open(f).convert('RGB').getcolors(1 << 24) or []))
               Image.open(best).save('uefi-site/uefi-qemu.png')
           PY
-          rm -f uefi-site/harness-cube.ppm uefi-site/harness.wav
+          rm -f uefi-site/harness-hd.ppm uefi-site/harness.wav
           cp uefi/out/qemu/serial-clean.txt uefi-site/uefi-qemu.txt || true
           cp uefi/out/qemu-silent/serial-clean.txt uefi-site/uefi-qemu-silent.txt || true
           cp uefi/out/rtrack.map uefi-site/uefi-rtrack.map.txt

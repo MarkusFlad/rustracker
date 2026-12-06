@@ -1,16 +1,21 @@
 //! UEFI layer: runs the Rustracker as a UEFI application (BOOTX64.EFI) on today's PCs, in
 //! 64-bit long mode under the firmware's boot services, which stay in charge of interrupts,
-//! keyboard and files. Everything else is the DOS program (dos/play.rs, dos/hda.rs and the
-//! renderer with `cfg(dos)`).
+//! keyboard and files. Main loop, mixing, benchmark and the HD Audio driver are those of the
+//! DOS edition (dos/play.rs, dos/hda.rs); the renderer draws at the screen's resolution
+//! (`cfg(uefi)`: up to 1920 x 1200, with the fixed-point mixer of DOS).
 //!
 //! * Sound: Intel HD Audio (dos/hda.rs) with a buffer of [`HDA_BLOCKS`] blocks. A periodic
 //!   timer event of the firmware looks at the stream position and mixes the next block when
-//!   the stream has left one, like timer 0 in DOS. Without HD Audio (or with /N) the time
-//!   stamp counter runs the clock and the timer event mixes into a buffer nobody plays.
-//! * Picture: the linear framebuffer of the Graphics Output Protocol (GOP). The smallest
-//!   mode of at least 640 x 400 is chosen (/G keeps the firmware's mode), the 320 x 200
-//!   frame is enlarged by a whole factor and centred; only the pixels that changed since the
-//!   last frame are written. Without a usable framebuffer the GOP's Blt function copies.
+//!   the stream has left one, like timer 0 in DOS; the main loop looks as well, a few times
+//!   per frame, because some firmware sends the event only 18 times per second. Without HD
+//!   Audio (or with /N) the time stamp counter runs the clock and the blocks go into a buffer
+//!   nobody plays.
+//! * Picture: the linear framebuffer of the Graphics Output Protocol (GOP), in 1920 x 1080
+//!   if the firmware offers it (else the largest mode the renderer can fill), drawn at that
+//!   size; /G keeps the firmware's mode (a larger one is drawn at a half or a third and
+//!   enlarged), /L draws 320 x 200 as in DOS and enlarges it. Only the pixels that changed
+//!   since the last frame are written, and a free MTRR makes the framebuffer write-combining
+//!   while the program runs. Without a usable framebuffer the GOP's Blt function copies.
 //! * Keyboard: the firmware's text input; the keys are translated to the set-1 codes of the
 //!   DOS edition (for the + and - keys on US and German layouts alike).
 //! * Files: the song, RTRACK.CFG (options) next to the program; RTRACK.LOG (the messages)
@@ -21,6 +26,7 @@
 
 use crate::api::*;
 use crate::gfx::TextBuf;
+use crate::vis::{FB_PIXELS, MAXW};
 
 extern "C" {
     fn inb(port: u32) -> u32;
@@ -34,6 +40,10 @@ extern "C" {
     fn peek32(addr: *const u32) -> u32;
     fn poke32(addr: *mut u32, value: u32);
     fn rt_tsc() -> f64;
+    fn rt_rdmsr(msr: u32) -> u64;
+    fn rt_cpuid(leaf: u32, out: *mut u32);
+    fn rt_mtrr_write(index: u32, base: u64, mask: u64);
+    fn rt_copy32(dst: usize, src: usize, n: usize);
 }
 
 #[path = "../dos/hda.rs"]
@@ -43,9 +53,11 @@ use hda::*;
 pub(crate) mod play;
 use play::*;
 
-/// Blocks in the HD Audio stream's buffer (93 ms at 44.1 kHz): the firmware's timer event
-/// may come only every 10 ms, and a frame may hold it up while the firmware works.
-const HDA_BLOCKS: u32 = 4;
+/// Blocks in the HD Audio stream's buffer (186 ms at 44.1 kHz): the firmware's timer event
+/// may come only every 55 ms (18.2 Hz on the Haswell's board), and a slow frame in between.
+const HDA_BLOCKS: u32 = 8;
+/// Normal play does not wait for a retrace (GOP has none): see `bench_detail` in play.rs.
+const RETRACE: bool = false;
 
 // ------------------------------------------------------------------ firmware tables
 
@@ -299,6 +311,7 @@ static mut RUNNING: bool = false;
 static mut HUNG: bool = false;
 // options
 static mut KEEP_MODE: bool = false; // /G
+static mut LOW_RES: bool = false; // /L: 320 x 200 as in DOS
 static mut POWER_OFF: bool = false; // /O: switch the PC off at the end (automatic tests)
 static mut SHELL: bool = false; // started from the UEFI shell (with a command line)
 static mut HELP: bool = false;
@@ -312,6 +325,7 @@ static mut GOP: *mut Gop = 0 as *mut Gop;
 static mut MODE0: u32 = 0; // the firmware's mode, restored at the end
 static mut MODE_SET: bool = false;
 static mut FB: usize = 0; // framebuffer, 0 = copy with Blt
+static mut FB_BASE: u64 = 0; // its physical address (also with Blt)
 static mut FMT: u32 = 0; // 0 = bytes R, G, B; else B, G, R
 static mut STRIDE: usize = 0; // pixels per line of the framebuffer
 static mut SCR_W: u32 = 0;
@@ -319,17 +333,23 @@ static mut SCR_H: u32 = 0;
 static mut SCALE: usize = 1;
 static mut OX: usize = 0;
 static mut OY: usize = 0;
-/// What is on the screen (in the screen's pixel format), per pixel of the 320 x 200 frame.
-static mut SHOWN: [u32; 64000] = [0; 64000];
+/// The frame on the screen, as the renderer drew it (RGBA).
+static mut SHOWN: [u32; FB_PIXELS] = [0; FB_PIXELS];
 /// First and last changed column of each line in the current frame (none: first > last).
-static mut ROW_X0: [u32; 200] = [0; 200];
-static mut ROW_X1: [u32; 200] = [0; 200];
-/// One line of the frame enlarged, for Blt (up to 8 times).
-static mut ROWBUF: [u32; 320 * 8 * 8] = [0; 320 * 8 * 8];
+static mut ROW_X0: [u32; MAX_H] = [0; MAX_H];
+static mut ROW_X1: [u32; MAX_H] = [0; MAX_H];
+/// Part of a line of the frame, enlarged.
+static mut ROWBUF: [u32; MAX_LINE] = [0; MAX_LINE];
 static mut NEXT_FRAME: f64 = 0.0;
+/// The variable MTRR that makes the framebuffer write-combining (-1: none), and what it held.
+static mut MTRR_SLOT: i32 = -1;
+static mut MTRR_OLD: [u64; 2] = [0; 2];
 
 /// Largest enlargement of the picture.
 const MAX_SCALE: usize = 8;
+/// Most lines of a frame, and most pixels of a screen line.
+const MAX_H: usize = 2048;
+const MAX_LINE: usize = 8192;
 
 // ------------------------------------------------------------------ for dos/play.rs, dos/hda.rs
 
@@ -418,35 +438,49 @@ fn key_code(scan: u32, ch: u32) -> i32 {
     -1
 }
 
-/// Puts frame `fb` on the screen: converts the pixels that changed into the screen's format
-/// (the time stamp after that is the first result), waits for the next 1/70 s in normal play
-/// (second result: the time stamp after waiting) and writes the changed lines, enlarged.
+/// Puts frame `fb` on the screen: finds in each line the part that changed since the last
+/// frame (the time stamp after that is the first result), waits for the next 1/70 s in
+/// normal play (second result: the time stamp after waiting) and writes those parts,
+/// converted into the screen's pixel format. In between it looks at the sound, which the
+/// firmware's timer event may serve too rarely.
 unsafe fn present(fb: usize, frame: u32, bench: u32) -> (f64, f64, bool) {
     let _ = frame;
+    poll_now();
+    let w = FRAME_W as usize;
+    let h = FRAME_H as usize;
     let mut y = 0;
-    while y < 200 {
-        let mut x0 = 320u32;
-        let mut x1 = 0u32;
-        let mut x = 0;
-        while x < 320 {
-            let i = y * 320 + x;
-            let c = *((fb + i * 4) as *const u32);
-            let s = if FMT == 0 {
-                c & 0x00FF_FFFF
-            } else {
-                ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
-            };
-            if s != SHOWN[i] {
-                SHOWN[i] = s;
-                if x0 == 320 {
-                    x0 = x as u32;
-                }
-                x1 = x as u32;
-            }
-            x += 1;
+    while y < h {
+        let a = fb + y * w * 4;
+        let b = (&raw mut SHOWN[y * w]) as usize;
+        // first and last changed pixel, comparing two at a time from both ends
+        let mut x0 = 0;
+        while x0 + 2 <= w && *((a + x0 * 4) as *const u64) == *((b + x0 * 4) as *const u64) {
+            x0 += 2;
         }
-        ROW_X0[y] = x0;
-        ROW_X1[y] = x1;
+        while x0 < w && *((a + x0 * 4) as *const u32) == *((b + x0 * 4) as *const u32) {
+            x0 += 1;
+        }
+        let mut x1 = w;
+        if x0 < w {
+            while x1 >= x0 + 2
+                && *((a + x1 * 4 - 8) as *const u64) == *((b + x1 * 4 - 8) as *const u64)
+            {
+                x1 -= 2;
+            }
+            while *((a + x1 * 4 - 4) as *const u32) == *((b + x1 * 4 - 4) as *const u32) {
+                x1 -= 1;
+            }
+            let mut x = x0;
+            while x < x1 {
+                *((b + x * 4) as *mut u32) = *((a + x * 4) as *const u32);
+                x += 1;
+            }
+            ROW_X0[y] = x0 as u32;
+            ROW_X1[y] = (x1 - 1) as u32;
+        } else {
+            ROW_X0[y] = 1;
+            ROW_X1[y] = 0;
+        }
         y += 1;
     }
     let c4 = tsc();
@@ -454,7 +488,17 @@ unsafe fn present(fb: usize, frame: u32, bench: u32) -> (f64, f64, bool) {
     if bench != 1 {
         // as DOS waits for the retrace: at most 70 frames per second
         let period = TSC_MS * (1000.0 / 70.0);
-        while rt_tsc() < NEXT_FRAME {}
+        let mut next_poll = 0.0;
+        loop {
+            let now = rt_tsc();
+            if now >= NEXT_FRAME {
+                break;
+            }
+            if now >= next_poll {
+                poll_now();
+                next_poll = now + TSC_MS * 0.5;
+            }
+        }
         let now = rt_tsc();
         NEXT_FRAME = if now - NEXT_FRAME > period {
             now + period
@@ -465,65 +509,65 @@ unsafe fn present(fb: usize, frame: u32, bench: u32) -> (f64, f64, bool) {
     }
     let c5 = tsc();
     y = 0;
-    while y < 200 {
+    while y < h {
         if ROW_X0[y] <= ROW_X1[y] {
             show_row(y, ROW_X0[y] as usize, ROW_X1[y] as usize);
         }
+        if y % 256 == 255 {
+            poll_now(); // a whole Full HD frame is 8 MB: without write-combining 60 ms
+        }
         y += 1;
     }
+    poll_now();
     (c4, c5, waited)
 }
 
-/// Writes columns `x0..=x1` of line `y` of the frame, enlarged, to the screen.
+/// Writes columns `x0..=x1` of line `y` of the frame to the screen, converted into its pixel
+/// format and enlarged: with rt_copy32 (8-byte stores, also fast when the framebuffer is not
+/// write-combining) or with the GOP's Blt.
 unsafe fn show_row(y: usize, x0: usize, x1: usize) {
     let s = SCALE;
-    if FB != 0 {
-        let mut dy = 0;
-        while dy < s {
-            let mut p = FB + ((OY + y * s + dy) * STRIDE + OX + x0 * s) * 4;
-            let mut x = x0;
-            while x <= x1 {
-                let c = SHOWN[y * 320 + x];
-                let mut k = 0;
-                while k < s {
-                    *(p as *mut u32) = c;
-                    p += 4;
-                    k += 1;
-                }
-                x += 1;
-            }
-            dy += 1;
+    let src = y * FRAME_W as usize;
+    let n = (x1 - x0 + 1) * s;
+    let mut o = 0;
+    let mut x = x0;
+    while x <= x1 {
+        let c = SHOWN[src + x];
+        let p = if FMT == 0 {
+            c & 0x00FF_FFFF
+        } else {
+            ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+        };
+        let mut k = 0;
+        while k < s {
+            ROWBUF[o] = p;
+            o += 1;
+            k += 1;
         }
-    } else {
-        let w = (x1 - x0 + 1) * s;
-        let mut dy = 0;
-        while dy < s {
-            let mut x = x0;
-            let mut o = dy * w;
-            while x <= x1 {
-                let c = SHOWN[y * 320 + x];
-                let mut k = 0;
-                while k < s {
-                    ROWBUF[o] = c;
-                    o += 1;
-                    k += 1;
-                }
-                x += 1;
-            }
-            dy += 1;
+        x += 1;
+    }
+    let line = (&raw const ROWBUF[0]) as usize;
+    let mut dy = 0;
+    while dy < s {
+        let ty = OY + y * s + dy;
+        let tx = OX + x0 * s;
+        if FB != 0 {
+            rt_copy32(FB + (ty * STRIDE + tx) * 4, line, n);
+        } else {
+            ((*GOP).blt)(
+                GOP,
+                line as *mut u32,
+                BLT_BUFFER_TO_VIDEO,
+                0,
+                0,
+                tx,
+                ty,
+                n,
+                1,
+                n * 4,
+            );
         }
-        ((*GOP).blt)(
-            GOP,
-            (&raw mut ROWBUF) as *mut u32,
-            BLT_BUFFER_TO_VIDEO,
-            0,
-            0,
-            OX + x0 * s,
-            OY + y * s,
-            w,
-            s,
-            w * 4,
-        );
+        dy += 1;
     }
 }
 
@@ -774,8 +818,8 @@ unsafe fn options_from_ucs2(p: usize, n: usize) {
     parse_options((&raw const buf[0]) as usize, k, true);
 }
 
-/// Reads the options of `n` bytes from `p`: /B benchmark, /G keep the screen mode, /N no
-/// sound, /? help; for automatic tests /T<n> (quit after n s), /B<n> (benchmark with n s
+/// Reads the options of `n` bytes from `p`: /B benchmark, /G keep the screen mode, /L 320 x
+/// 200, /N no sound, /? help; for automatic tests /T<n> (quit after n s), /B<n> (benchmark with n s
 /// per scene, then quit) and /O (switch off at the end). Another word is the song; on the
 /// shell's command line (`cmd`) the first word is the program itself.
 unsafe fn parse_options(p: usize, n: usize, cmd: bool) {
@@ -812,6 +856,8 @@ unsafe fn parse_options(p: usize, n: usize, cmd: bool) {
                 SILENT = true; // N
             } else if o == 71 {
                 KEEP_MODE = true; // G
+            } else if o == 76 {
+                LOW_RES = true; // L
             } else if o == 79 {
                 POWER_OFF = true; // O
             } else {
@@ -872,13 +918,16 @@ unsafe fn help() {
     log(b"in RTRACK.CFG next to the program; without a song NEON.MOD)\r\n");
     log(b"  /B  benchmark: every view for 15 s, then a table (also in BENCH.TXT)\r\n");
     log(b"  /G  keep the firmware's screen mode (often the screen's own resolution)\r\n");
+    log(b"  /L  320 x 200 as in the DOS edition, enlarged\r\n");
     log(b"  /N  no sound (the processor's time stamp counter runs the clock)\r\n");
     log(b"  /?  this help\r\n");
 }
 
 // ------------------------------------------------------------------ screen
 
-/// Finds the Graphics Output Protocol, chooses and sets the screen mode and clears it.
+/// Finds the Graphics Output Protocol, chooses and sets the screen mode, the size of the
+/// frames and their enlargement, clears the screen and makes the framebuffer
+/// write-combining.
 unsafe fn screen_init() -> bool {
     let mut g: usize = 0;
     if ((*BS).locate_protocol)(&GOP_GUID, 0, &mut g) != 0 || g == 0 {
@@ -888,26 +937,7 @@ unsafe fn screen_init() -> bool {
     GOP = g as *mut Gop;
     let m = (*GOP).mode;
     MODE0 = (*m).mode;
-    let mut best = MODE0;
-    if !KEEP_MODE {
-        // the smallest mode with room for the picture enlarged twice: the least to copy
-        let mut best_px = 0xFFFF_FFFF_u64;
-        let mut i = 0;
-        while i < (*m).max_mode {
-            let mut size = 0usize;
-            let mut info: *const ModeInfo = 0 as *const ModeInfo;
-            if ((*GOP).query_mode)(GOP, i, &mut size, &mut info) == 0 && info as usize != 0 {
-                let w = (*info).width as u64;
-                let h = (*info).height as u64;
-                if w >= 640 && h >= 400 && w * h < best_px {
-                    best = i;
-                    best_px = w * h;
-                }
-                ((*BS).free_pool)(info as usize);
-            }
-            i += 1;
-        }
-    }
+    let best = if KEEP_MODE { MODE0 } else { choose_mode() };
     if best != MODE0 {
         if ((*GOP).set_mode)(GOP, best) == 0 {
             MODE_SET = true;
@@ -922,39 +952,49 @@ unsafe fn screen_init() -> bool {
     SCR_H = (*info).height;
     STRIDE = (*info).stride as usize;
     FMT = (*info).format;
-    FB = if FMT <= 1 { (*m).fb_base as usize } else { 0 };
-    let sx = SCR_W as usize / 320;
-    let sy = SCR_H as usize / 200;
-    SCALE = if sx < sy { sx } else { sy };
-    if SCALE > MAX_SCALE {
-        SCALE = MAX_SCALE;
+    FB_BASE = (*m).fb_base;
+    FB = if FMT <= 1 { FB_BASE as usize } else { 0 };
+    let (sw, sh) = (SCR_W as usize, SCR_H as usize);
+    if LOW_RES {
+        // 320 x 200 as in DOS, enlarged as far as it fits
+        let sx = sw / 320;
+        let sy = sh / 200;
+        SCALE = if sx < sy { sx } else { sy };
+        if SCALE > MAX_SCALE {
+            SCALE = MAX_SCALE;
+        }
+        FRAME_W = 320;
+        FRAME_H = 200;
+        FRAME_CSS = 0.5;
+    } else {
+        // the screen's own size, or a half, a third ... of it if the renderer cannot fill it
+        SCALE = 1;
+        while SCALE < MAX_SCALE
+            && (sw / SCALE > MAXW || (sw / SCALE) * (sh / SCALE) > FB_PIXELS || sh / SCALE > MAX_H)
+        {
+            SCALE += 1;
+        }
+        FRAME_W = (sw / SCALE) as i32;
+        FRAME_H = (sh / SCALE) as i32;
+        // text as in a browser at 100 % on a Full HD screen
+        let css = FRAME_H as f64 / 1080.0;
+        FRAME_CSS = if css < 0.5 { 0.5 } else { css };
     }
-    if SCALE < 1 {
-        log(b"The screen is smaller than 320 x 200.\r\n");
+    if SCALE < 1 || FRAME_W < 320 || FRAME_H < 200 || sw > MAX_LINE {
+        log(b"The screen is smaller than 320 x 200 or wider than 8192.\r\n");
         screen_done();
         return false;
     }
-    OX = (SCR_W as usize - 320 * SCALE) / 2;
-    OY = (SCR_H as usize - 200 * SCALE) / 2;
+    OX = (sw - FRAME_W as usize * SCALE) / 2;
+    OY = (sh - FRAME_H as usize * SCALE) / 2;
     if FB == 0 {
         FMT = 1; // Blt takes bytes B, G, R
     }
     let mut black = 0u32;
-    ((*GOP).blt)(
-        GOP,
-        &mut black,
-        BLT_VIDEO_FILL,
-        0,
-        0,
-        0,
-        0,
-        SCR_W as usize,
-        SCR_H as usize,
-        0,
-    );
+    ((*GOP).blt)(GOP, &mut black, BLT_VIDEO_FILL, 0, 0, 0, 0, sw, sh, 0);
     let mut i = 0;
-    while i < 64000 {
-        SHOWN[i] = 0xFF00_0000; // matches no pixel: the first frame is drawn completely
+    while i < FRAME_W as usize * FRAME_H as usize {
+        SHOWN[i] = 0; // matches no pixel (alpha 0): the first frame is drawn completely
         i += 1;
     }
     log(b"Screen ");
@@ -965,22 +1005,147 @@ unsafe fn screen_init() -> bool {
     log_dec((*m).mode);
     log(b" of ");
     log_dec((*m).max_mode);
-    log(b"), picture enlarged ");
+    log(b"), picture ");
+    log_dec(FRAME_W as u32);
+    log(b" x ");
+    log_dec(FRAME_H as u32);
+    log(b" enlarged ");
     log_dec(SCALE as u32);
     log(b" times, ");
     if FB != 0 {
         log(b"framebuffer at ");
-        log_hex(((*m).fb_base >> 32) as u32, 8);
-        log_hex((*m).fb_base as u32, 8);
+        log_hex((FB_BASE >> 32) as u32, 8);
+        log_hex(FB_BASE as u32, 8);
     } else {
         log(b"copied with Blt");
     }
     log(b"\r\n");
+    framebuffer_wc();
     true
 }
 
-/// Gives the firmware its screen mode back and clears the text console.
+/// The screen mode to use: 1920 x 1080 if the firmware has it, else the largest mode the
+/// renderer can fill (at most [`MAXW`] wide and [`FB_PIXELS`] pixels); with /L the smallest
+/// mode of at least 640 x 400, the least to copy for 320 x 200 enlarged twice.
+unsafe fn choose_mode() -> u32 {
+    let m = (*GOP).mode;
+    let mut best = MODE0;
+    let mut best_px = 0u64;
+    let mut full_hd = false;
+    let mut i = 0;
+    while i < (*m).max_mode {
+        let mut size = 0usize;
+        let mut info: *const ModeInfo = 0 as *const ModeInfo;
+        if ((*GOP).query_mode)(GOP, i, &mut size, &mut info) == 0 && info as usize != 0 {
+            let w = (*info).width as u64;
+            let h = (*info).height as u64;
+            if LOW_RES {
+                if w >= 640 && h >= 400 && (best_px == 0 || w * h < best_px) {
+                    best = i;
+                    best_px = w * h;
+                }
+            } else if w == 1920 && h == 1080 {
+                best = i;
+                full_hd = true;
+            } else if !full_hd
+                && w <= MAXW as u64
+                && w * h <= FB_PIXELS as u64
+                && h <= MAX_H as u64
+                && w * h > best_px
+            {
+                best = i;
+                best_px = w * h;
+            }
+            ((*BS).free_pool)(info as usize);
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Makes the framebuffer write-combining with a free variable MTRR of the processor, so that
+/// writes to it are collected into bursts instead of going out one by one: the firmware
+/// leaves it uncached, where a Full HD frame (8 MB) takes some 60 ms. The range must be a
+/// power of two aligned to its size, and no other MTRR may cover it. [`screen_done`] puts the
+/// MTRR back.
+unsafe fn framebuffer_wc() {
+    if FB == 0 {
+        return;
+    }
+    let mut r = [0u32; 4];
+    rt_cpuid(1, &raw mut r[0]);
+    let cap = if r[3] & (1 << 12) != 0 {
+        rt_rdmsr(0xFE)
+    } else {
+        0
+    };
+    if cap & 0x400 == 0 {
+        log(b"Framebuffer uncached (the processor has no write-combining MTRR).\r\n");
+        return;
+    }
+    let n = (cap & 0xFF) as u32;
+    rt_cpuid(0x8000_0000, &raw mut r[0]);
+    let mut bits = 36u32;
+    if r[0] >= 0x8000_0008 {
+        rt_cpuid(0x8000_0008, &raw mut r[0]);
+        bits = r[0] & 0xFF;
+    }
+    let top = 1u64 << (bits as u64);
+    let bytes = (STRIDE * SCR_H as usize * 4) as u64;
+    let mut size = 4096u64;
+    while size < bytes {
+        size = size * 2;
+    }
+    if FB_BASE % size != 0 || FB_BASE + size > top {
+        log(b"Framebuffer uncached (not aligned for an MTRR).\r\n");
+        return;
+    }
+    let mask = top - size;
+    let mut free = n;
+    let mut i = 0;
+    while i < n {
+        let b = rt_rdmsr(0x200 + 2 * i);
+        let mk = rt_rdmsr(0x201 + 2 * i);
+        if mk & 0x800 == 0 {
+            if free == n {
+                free = i;
+            }
+        } else {
+            // two aligned ranges overlap if their bases agree on the bits of the larger one
+            let both = mk & mask & (top - 4096);
+            if b & both == FB_BASE & both {
+                if b & 0xFF == 1 {
+                    log(b"Framebuffer write-combining (by the firmware).\r\n");
+                } else {
+                    log(b"Framebuffer uncached (MTRR ");
+                    log_dec(i);
+                    log(b" covers it).\r\n");
+                }
+                return;
+            }
+        }
+        i += 1;
+    }
+    if free == n {
+        log(b"Framebuffer uncached (no free MTRR).\r\n");
+        return;
+    }
+    MTRR_OLD = [rt_rdmsr(0x200 + 2 * free), rt_rdmsr(0x201 + 2 * free)];
+    MTRR_SLOT = free as i32;
+    rt_mtrr_write(free, FB_BASE | 1, mask | 0x800);
+    log(b"Framebuffer write-combining (MTRR ");
+    log_dec(free);
+    log(b", ");
+    log_dec((size >> 20) as u32);
+    log(b" MB)\r\n");
+}
+
+/// Gives the firmware its MTRR and screen mode back and clears the text console.
 unsafe fn screen_done() {
+    if MTRR_SLOT >= 0 {
+        rt_mtrr_write(MTRR_SLOT as u32, MTRR_OLD[0], MTRR_OLD[1]);
+        MTRR_SLOT = -1;
+    }
     if MODE_SET {
         ((*GOP).set_mode)(GOP, MODE0);
         MODE_SET = false;
@@ -995,33 +1160,48 @@ unsafe fn screen_done() {
 extern "efiapi" fn tick(_event: usize, _ctx: usize) {
     unsafe {
         TICKS += 1;
-        if !RUNNING {
-            return;
-        }
-        let mut hang = false;
-        let mut n = 0;
-        if HDA {
-            while n < HDA_BLOCKS && hda_block_left(NEXT_BLOCK) {
-                if block_done() {
-                    hang = true;
-                }
-                n += 1;
-            }
-        } else {
-            let due = ((rt_tsc() - T0) / TSC_BLOCK) as u32;
-            while N_IRQ < due && n < 8 {
-                if block_done() {
-                    hang = true;
-                }
-                n += 1;
-            }
-        }
-        if hang {
-            RUNNING = false;
-            HUNG = true;
-            hda_stop();
+        if RUNNING {
+            poll();
         }
     }
+}
+
+/// Mixes the blocks that are due: with HD Audio those the stream has left, without sound as
+/// many as the time stamp counter says. Runs at TPL_CALLBACK (timer event or [`poll_now`]).
+unsafe fn poll() {
+    let mut hang = false;
+    let mut n = 0;
+    if HDA {
+        while n < HDA_BLOCKS && hda_block_left(NEXT_BLOCK) {
+            if block_done() {
+                hang = true;
+            }
+            n += 1;
+        }
+    } else {
+        let due = ((rt_tsc() - T0) / TSC_BLOCK) as u32;
+        while N_IRQ < due && n < 8 {
+            if block_done() {
+                hang = true;
+            }
+            n += 1;
+        }
+    }
+    if hang {
+        RUNNING = false;
+        HUNG = true;
+        hda_stop();
+    }
+}
+
+/// [`poll`] from the main loop, with the timer event held back meanwhile.
+unsafe fn poll_now() {
+    if !RUNNING {
+        return;
+    }
+    let old = ((*BS).raise_tpl)(TPL_CALLBACK);
+    poll();
+    ((*BS).restore_tpl)(old);
 }
 
 /// Starts playback: the whole buffer mixed ahead, the stream running (if there is sound),

@@ -9,7 +9,7 @@ cd "$(dirname "$0")"
 OUT=out
 mkdir -p $OUT
 FLAGS="--edition 2021 --crate-type lib --emit obj -C opt-level=3 -C panic=abort \
-    -C overflow-checks=no --cfg dos --cfg uefi"
+    -C overflow-checks=no --cfg uefi"
 # x86_64-pc-windows-msvc: objects in the PE/COFF format of UEFI, with its calling convention
 RUSTC_BOOTSTRAP=1 rustc $FLAGS --target x86_64-pc-windows-msvc -o $OUT/rtrack.obj rtrack.rs
 nasm -f win64 rt64.asm -o $OUT/rt64.obj

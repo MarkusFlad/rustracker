@@ -23,5 +23,6 @@ codegen-units = 1
 panic = "abort"
 
 [lints.rust]
-# `--cfg dos` selects the small buffers of the DOS build (dos/build.sh)
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dos)'] }
+# `--cfg dos` selects the small buffers of the DOS build (dos/build.sh), `--cfg uefi` the
+# Full HD buffers and the fixed-point mixer of the UEFI build (uefi/build.sh)
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dos)', 'cfg(uefi)'] }

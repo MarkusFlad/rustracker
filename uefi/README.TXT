@@ -3,9 +3,10 @@ RUSTRACKER for UEFI
 
 A MOD player with pattern display, oscilloscope, spectrum, Mandelbrot, cube,
 voxel, lake and demo scene views, written in Rust (without a standard library).
-The same program as RUSTRACKER for DOS, started by the firmware of today's PCs
-instead of DOS: 64-bit, with the firmware's graphics output, keyboard and
-files, and its own small driver for Intel HD Audio.
+The program of RUSTRACKER for DOS, started by the firmware of today's PCs
+instead of DOS: 64-bit, drawing at the screen's resolution (Full HD if the
+firmware offers it), with the firmware's graphics output, keyboard and files,
+and its own small driver for Intel HD Audio.
 
 Installation: copy the folder EFI onto a USB stick formatted with FAT32 (or
 FAT16). It holds EFI\BOOT\BOOTX64.EFI, the path a PC boots from a removable
@@ -27,9 +28,11 @@ From the UEFI shell the command line works as well:
 Options:  /B   benchmark: every view for 15 s, then a table of frames per
                second on the screen and in BENCH.TXT, with where the time goes
           /G   keep the firmware's screen mode (often the screen's own
-               resolution) and enlarge the picture as far as it fits;
-               otherwise the program takes the smallest mode of at least
-               640 x 400 (usually 640 x 480) and enlarges 320 x 200 twice
+               resolution); a mode larger than 1920 x 1200 is drawn at a
+               half (or a third ...) and enlarged. Otherwise the program
+               takes 1920 x 1080, or the largest mode up to 1920 x 1200
+          /L   320 x 200 as in the DOS edition, in the smallest mode of at
+               least 640 x 400 (usually 640 x 480), enlarged
           /N   no sound: the processor's time stamp counter runs the clock
           /?   help
 
@@ -50,15 +53,18 @@ also its table to BENCH.TXT.
 
 Requirements
   * A PC with x86-64 UEFI firmware (most PCs since about 2012) and a screen
-    the firmware can show pictures on.
+    the firmware can show pictures on. For Full HD a fast processor helps;
+    the messages tell whether the framebuffer could be made write-combining
+    (otherwise every frame is written uncached, which is slow at Full HD).
   * For sound: Intel HD Audio with an analog output (line out, headphones or
     speakers), 44.1 or 48 kHz. Without it the program plays silently.
   * Secure Boot off.
 
-Tested on a Core i7-4770 (Haswell, 2013) with a Gigabyte board, started from
-the "UEFI:" entry of its boot menu: it plays over HD Audio
-(Realtek ALC898) and draws every view but the Mandelbrot zoom at the full 70
-frames per second. The project's CI also runs it in QEMU with the OVMF
+The first version (320 x 200 only) was tested on a Core i7-4770 (Haswell,
+2013) with a Gigabyte board, started from the "UEFI:" entry of its boot menu:
+it played over HD Audio (Realtek ALC898) and drew every view but the
+Mandelbrot zoom at the full 70 frames per second. The Full HD version has not
+yet run on real hardware. The project's CI runs it in QEMU with the OVMF
 firmware and an emulated HD Audio controller, and with a test program on Linux
 that plays the firmware.
 

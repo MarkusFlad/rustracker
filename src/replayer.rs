@@ -82,8 +82,8 @@ fn rd_i8(m: *const u8, i: usize) -> f32 {
     unsafe { *((m as usize + i) as *const u8) as i8 as f32 }
 }
 
-/// Signed sample byte `i` of the module as an integer, -128..127 (DOS mixer).
-#[cfg(dos)]
+/// Signed sample byte `i` of the module as an integer, -128..127 (fixed-point mixer).
+#[cfg(any(dos, uefi))]
 #[inline(always)]
 fn rd_s8(m: *const u8, i: usize) -> i32 {
     let v = rd(m, i) as i32;
@@ -945,7 +945,7 @@ impl Player {
     ///   clamped)
     /// * `chan_out` - receives each channel's signal as in [`Player::render`]
     /// * `frames` - number of frames
-    #[cfg(dos)]
+    #[cfg(any(dos, uefi))]
     pub fn render_int(&mut self, out: *mut i32, chan_out: *mut f32, frames: usize) {
         let nch = self.channels;
         let mut i = 0;
@@ -976,7 +976,7 @@ impl Player {
     /// Mixes `n` samples of channel `c` from frame `start` in fixed point: position as
     /// integer and 32-bit fraction, gain in 1/32768, panning in 1/4096. The same steps as
     /// [`Player::mix_channel`]; the channel state stays in floats between calls.
-    #[cfg(dos)]
+    #[cfg(any(dos, uefi))]
     fn mix_channel_int(
         &mut self,
         c: usize,

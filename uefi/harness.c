@@ -8,16 +8,19 @@
  * HD Audio controller with a small codec (DAC 2 -> line out 3, like QEMU's hda-output):
  * PCI configuration space, registers, command rings and an output stream that "plays" its
  * buffer in real time, writes it to a WAV file and counts blocks that were played twice
- * without being refilled.
+ * without being refilled. The processor's MTRRs are a table: the program may take a free
+ * one for the framebuffer and must give it back.
  *
  *   harness DIR [options]       DIR = root of the volume
  *     -p PATH     program's path on the volume, nodes separated by | (\EFI\BOOT\BOOTX64.EFI)
  *     -c TEXT     command line (as from the UEFI shell)
  *     -k KEYS     keys: ms:key,... with key a character or esc, up, down, left, right
- *     -m MODES    screen modes WxH,... (1024x768,640x480,800x600); the first is current
+ *     -m MODES    screen modes WxH,... (1024x768,640x480,1920x1080,800x600); the first is
+ *                 current
  *     -f N        pixel format 0 (RGB), 1 (BGR), 2 (bit masks) or 3 (Blt only)
  *     -s N        extra pixels per framebuffer line
  *     -t US       period of the firmware's timer (10000)
+ *     -u          an MTRR already covers the framebuffer (no write-combining then)
  *     -a          HD Audio controller;  -w FILE: write what it plays as WAV
  *     -o FILE     the last picture as PPM
  *
@@ -292,7 +295,43 @@ void poke8(uint8_t *a, uint32_t v) { if (in_bar(a)) mmio_write(a - bar, 1, v); e
 void poke16(uint16_t *a, uint32_t v) { if (in_bar(a)) mmio_write((uint8_t *)a - bar, 2, v); else *(volatile uint16_t *)a = v; }
 void poke32(uint32_t *a, uint32_t v) { if (in_bar(a)) mmio_write((uint8_t *)a - bar, 4, v); else *(volatile uint32_t *)a = v; }
 double rt_tsc(void) { return (double)__rdtsc(); }
+void rt_copy32(uint32_t *dst, const uint32_t *src, size_t n) { while (n--) *dst++ = *src++; }
 
+/* MTRRs: 10 variable ones, write-combining supported, default uncached, two used by the
+ * "firmware" for memory (-u: a third one, uncached, over the framebuffer) */
+static uint64_t mtrr[20], mtrr0[20];
+static int mtrr_writes;
+static int uc_over_fb;
+uint64_t rt_rdmsr(uint32_t msr) {
+    if (msr == 0xFE) return 0x50A;
+    if (msr == 0x2FF) return 0xC00;
+    if (msr >= 0x200 && msr < 0x214) return mtrr[msr - 0x200];
+    fprintf(stderr, "[harness] rdmsr %X\n", msr);
+    exit(97);
+}
+void rt_cpuid(uint32_t leaf, uint32_t *out) {
+    memset(out, 0, 16);
+    if (leaf == 1) out[3] = 1 << 12;             /* MTRR */
+    if (leaf == 0x80000000) out[0] = 0x80000008;
+    if (leaf == 0x80000008) out[0] = 48;         /* address bits (Linux addresses are high) */
+}
+void rt_mtrr_write(uint32_t i, uint64_t base, uint64_t mask) {
+    printf("[harness] MTRR %u: base %llx mask %llx\n", i, (unsigned long long)base, (unsigned long long)mask);
+    mtrr[2 * i] = base;
+    mtrr[2 * i + 1] = mask;
+    mtrr_writes++;
+}
+static void mtrr_setup(void) {
+    mtrr[0] = 0x06; mtrr[1] = 0xFF80000000ULL | 0x800;           /* 0..2 GB write-back */
+    mtrr[2] = 0x80000006; mtrr[3] = 0xFFC0000000ULL | 0x800;     /* 2..3 GB write-back */
+    memcpy(mtrr0, mtrr, sizeof mtrr);
+}
+/* -u: MTRR 2 makes the new framebuffer uncached (before and after: the program may not touch it) */
+static void mtrr_cover(uint64_t fb, uint64_t bytes) {
+    if (!uc_over_fb) return;
+    mtrr[4] = mtrr0[4] = fb;
+    mtrr[5] = mtrr0[5] = (0x1000000000000ULL - bytes) | 0x800;
+}
 /* ------------------------------------------------------------------ boot services */
 
 static void EFIAPI missing(void) {
@@ -359,6 +398,10 @@ static STATUS EFIAPI set_watchdog(uint64_t t, uint64_t code, uint64_t n, void *d
 
 /* ------------------------------------------------------------------ console */
 
+/* what the program wrote to the console, for the picture's size in its messages */
+static char console[65536];
+static size_t console_n;
+
 typedef struct { uint16_t scan, ch; } Key;
 static struct { long ms; uint16_t scan, ch; } keys[64];
 static int n_keys, next_key;
@@ -376,7 +419,12 @@ static STATUS EFIAPI read_key(void *t, Key *k) {
 }
 static STATUS EFIAPI out_string(void *t, const uint16_t *s) {
     (void)t;
-    for (; *s; s++) if (*s != 13) putchar(*s < 128 ? *s : '?');
+    for (; *s; s++)
+        if (*s != 13) {
+            char c = *s < 128 ? (char)*s : '?';
+            putchar(c);
+            if (console_n + 1 < sizeof console) console[console_n++] = c;
+        }
     fflush(stdout);
     return OK;
 }
@@ -397,6 +445,7 @@ static ModeInfo modes[16], cur_info;
 static GopMode gop_mode;
 static int n_modes, pix_format = 1, pad;
 static uint32_t *fb;        /* also for "Blt only", where the program cannot see it */
+static uint64_t fb_alloc;   /* bytes allocated for it (a power of two, aligned to itself) */
 static uint32_t *snap;      /* the picture before the last mode change */
 static ModeInfo snap_info;
 
@@ -420,7 +469,12 @@ static STATUS EFIAPI gop_set(void *t, uint32_t m) {
         snap_info = cur_info;
     }
     cur_info = modes[m];
-    fb = calloc((size_t)cur_info.stride * cur_info.h, 4);
+    /* aligned to its size rounded up to a power of two, as an MTRR wants it */
+    fb_alloc = 4096;
+    while (fb_alloc < (uint64_t)cur_info.stride * cur_info.h * 4) fb_alloc <<= 1;
+    fb = aligned_alloc(fb_alloc, fb_alloc);
+    memset(fb, 0, fb_alloc);
+    mtrr_cover((uint64_t)(uintptr_t)fb, fb_alloc);
     gop_mode.mode = m;
     gop_mode.info = &cur_info;
     gop_mode.fb_base = pix_format <= 2 ? (uint64_t)(uintptr_t)fb : 0;
@@ -442,21 +496,22 @@ static STATUS EFIAPI gop_blt(void *t, uint32_t *buf, uint32_t op, uint64_t sx, u
 
 /* the picture: black around it, every pixel of the frame a uniform square, not all one colour */
 static void check_picture(const uint32_t *p, const ModeInfo *m, const char *ppm) {
-    int sx = m->w / 320, sy = m->h / 200, s = sx < sy ? sx : sy;
-    if (s > 8) s = 8;
-    int ox = (m->w - 320 * s) / 2, oy = (m->h - 200 * s) / 2;
+    int fw = 320, fh = 200, s = 1;
+    const char *t = strstr(console, "picture ");
+    if (!t || sscanf(t, "picture %d x %d enlarged %d", &fw, &fh, &s) != 3) fail("no picture size in the messages");
+    int ox = (m->w - fw * s) / 2, oy = (m->h - fh * s) / 2;
     long outside = 0, uneven = 0, colours = 0;
     uint32_t first = p[oy * m->stride + ox];
     for (uint32_t y = 0; y < m->h; y++)
         for (uint32_t x = 0; x < m->w; x++) {
             uint32_t c = p[y * m->stride + x] & 0xFFFFFF;
-            int in = (int)x >= ox && (int)x < ox + 320 * s && (int)y >= oy && (int)y < oy + 200 * s;
+            int in = (int)x >= ox && (int)x < ox + fw * s && (int)y >= oy && (int)y < oy + fh * s;
             if (!in) { if (c) outside++; continue; }
             uint32_t tl = p[(oy + ((int)y - oy) / s * s) * m->stride + ox + ((int)x - ox) / s * s] & 0xFFFFFF;
             if (c != tl) uneven++;
             if (c != (first & 0xFFFFFF)) colours++;
         }
-    printf("[harness] picture %ux%u enlarged %d times at %d,%d: %ld pixels differ from the first\n", m->w, m->h, s, ox, oy, colours);
+    printf("[harness] screen %ux%u, picture %dx%d enlarged %d times at %d,%d: %ld pixels differ from the first\n", m->w, m->h, fw, fh, s, ox, oy, colours);
     if (outside) fail("pixels outside the picture");
     if (uneven) fail("enlarged pixels are not uniform");
     if (colours < 1000) fail("the picture is (almost) one colour");
@@ -608,6 +663,9 @@ static void report(STATUS status) {
         if (stale) fail("blocks were played twice without being refilled");
         if (running) fail("the stream still runs");
     } else printf("\n");
+    printf("[harness] %d MTRR writes\n", mtrr_writes);
+    if (memcmp(mtrr, mtrr0, sizeof mtrr)) fail("the MTRRs are not as before");
+    if (mtrr_writes && uc_over_fb) fail("an MTRR was set although another covers the framebuffer");
     if (wav) {
         long n = ftell(wav) - 44;
         uint32_t h[11] = {0x46464952, (uint32_t)n + 36, 0x45564157, 0x20746D66, 16, 0x00020001, 44100, 176400, 0x00100004, 0x61746164, (uint32_t)n};
@@ -627,7 +685,7 @@ static void EFIAPI reset_system(uint32_t type, STATUS status, uint64_t n, void *
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: harness DIR [options]\n"); return 2; }
     root_dir = argv[1];
-    const char *path = "\\EFI\\BOOT\\BOOTX64.EFI", *cmd = NULL, *mode_list = "1024x768,640x480,800x600", *ppm = NULL;
+    const char *path = "\\EFI\\BOOT\\BOOTX64.EFI", *cmd = NULL, *mode_list = "1024x768,640x480,1920x1080,800x600", *ppm = NULL;
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
         if (!strcmp(a, "-p")) path = v, i++;
@@ -638,6 +696,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-t")) timer_us = atol(v), i++;
         else if (!strcmp(a, "-o")) ppm = v, i++;
         else if (!strcmp(a, "-a")) hda_setup();
+        else if (!strcmp(a, "-u")) uc_over_fb = 1;
         else if (!strcmp(a, "-w")) { wav = fopen(v, "wb"); fseek(wav, 44, SEEK_SET); i++; }
         else if (!strcmp(a, "-k")) {
             for (const char *s = v; *s && n_keys < 64;) {
@@ -664,6 +723,7 @@ int main(int argc, char **argv) {
         if (*s == ',') s++;
     }
     gop_mode.max_mode = n_modes;
+    mtrr_setup();
     gop_set(NULL, 0);
     free(snap);
     snap = NULL;

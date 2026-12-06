@@ -24,19 +24,24 @@ diesem Zustand und kehrt am Ende zur Firmware zurück.
 | Datei | Sprache | Aufgabe |
 |---|---|---|
 | `uefi/uefi.rs` | Rust | die UEFI-Schicht: Tabellen der Firmware, Timer-Event, Bildschirm (GOP), Tastatur, Dateien, Optionen, Ablauf |
-| `uefi/rtrack.rs` | Rust | Wurzel des Crates: bindet `src/` mit `--cfg dos` ein und dazu `dos/play.rs` und `dos/hda.rs` |
-| `uefi/rt64.asm` | Assembler, 64 Bit | `memcpy` und Co., Ports, Gerätespeicher, Zeitstempelzähler |
+| `uefi/rtrack.rs` | Rust | Wurzel des Crates: bindet `src/` mit `--cfg uefi` ein und dazu `dos/play.rs` und `dos/hda.rs` |
+| `uefi/rt64.asm` | Assembler, 64 Bit | `memcpy` und Co., Ports, Gerätespeicher, Zeitstempelzähler, CPUID, MTRR, Kopieren in den Framebuffer |
 | `uefi/harness.c` | C | Testprogramm für Linux, das die Firmware spielt, mit nachgebildetem HD-Audio-Controller |
 | `uefi/qemu_test.sh` | Shell | startet das Programm in QEMU mit der OVMF-Firmware und einem HD-Audio-Gerät |
 | `uefi/build.sh`, `uefi/package.sh` | Shell | bauen und packen |
 | `dos/play.rs` | Rust | gemeinsam mit DOS: Mischen Block für Block, Renderer-Slots, Uhr der Anzeige, Tasten, Hauptschleife, Benchmark-Details |
 | `dos/hda.rs`, `src/hda_codec.rs` | Rust | gemeinsam mit DOS: der Treiber für Intel HD Audio |
 
-Die UEFI-Schicht hat rund 1 300 Zeilen Rust und 140 Zeilen Assembler. Alles andere ist das
-DOS-Programm: derselbe Renderer mit denselben `cfg(dos)`-Abweichungen (320 × 200, Festkomma-Mischer,
-kleinere Würfelflächen), derselbe HD-Audio-Treiber, dieselbe Hauptschleife und derselbe
-Benchmark. Deshalb sind die Benchmark-Werte beider Editionen direkt vergleichbar: Auf demselben
-PC unterscheiden sie sich nur darin, wie das Bild auf den Schirm kommt.
+Die UEFI-Schicht hat rund 1 450 Zeilen Rust und 240 Zeilen Assembler. Hauptschleife, Mischen,
+Benchmark und HD-Audio-Treiber kommen aus der DOS-Edition. Den Renderer übersetzt sie mit
+`--cfg uefi`: so wie im Browser, aber mit Platz für 1920 × 1200 Pixel und mit dem
+Festkomma-Mischer der DOS-Edition. Gezeichnet wird in der Auflösung des Bildschirms, am liebsten
+in Full HD.
+
+Die erste Fassung rechnete noch mit `--cfg dos` genau wie DOS in 320 × 200, mit kleineren
+Würfelflächen und Linien in Festkomma; aus ihr stammt der Vergleich mit DOS in
+[PENTIUM.md](PENTIUM.md#derselbe-haswell-unter-uefi). 320 × 200 gibt es heute noch mit `/L`,
+aber mit den Einstellungen des Browsers, also nicht mehr genau wie unter DOS gerechnet.
 
 ## Was DOS und UEFI teilen
 
@@ -48,15 +53,17 @@ Damit es nicht zwei Kopien gibt, die auseinanderlaufen, steht der gemeinsame Tei
 |---|---|---|
 | `log_byte` | Puffer im konventionellen Speicher, den der Lader ausgibt | Puffer, am Ende auf die Konsole und in `RTRACK.LOG` |
 | `next_key` | Scancodes vom Tastatur-Controller | Tasten der Firmware, übersetzt in dieselben Scancodes |
-| `present` | Palette, Umrechnung, Strahlrücklauf, VGA-Speicher | Umrechnung ins Pixelformat, höchstens 70 Bilder pro Sekunde, Framebuffer |
+| `present` | Palette, Umrechnung, Strahlrücklauf, VGA-Speicher | Änderungen suchen, höchstens 70 Bilder pro Sekunde, Pixelformat, Framebuffer |
+| `RETRACE` | ja: die Spalte 70HZ des Benchmarks zählt ganze Bildwechsel | nein: ein Bild dauert mindestens 1/70 s |
 | `block_position` | DMA-Zähler oder Timer 0 | Zeitstempelzähler (nur ohne Ton) |
 | `volume_hw` | Mixer des Sound Blasters oder Verstärker des Codecs | Verstärker des Codecs |
 | `irq_disable`, `irq_enable` | `cli`, `sti` | Prioritätsstufe der Firmware anheben und zurücksetzen |
 | `udelay` | Lesen von Port 80h | Zeitstempelzähler |
 | `hda_memory` | statisches Feld im Programm | Seiten unterhalb von 4 GB von der Firmware |
 
-Die Trennung ist bit-genau: Der DOS-Testrahmen liefert vorher und nachher dieselben Bilder und
-Meldungen.
+Dazu kommen die Größe der Bilder (`FRAME_W`, `FRAME_H`, unter DOS 320 × 200) und die Größe der
+Schrift (`FRAME_CSS`), die die UEFI-Schicht nach dem Bildschirmmodus setzt. Die Trennung ist
+bit-genau: Der DOS-Testrahmen liefert vorher und nachher dieselben Bilder und Meldungen.
 
 ## Bauen ohne `core`
 
@@ -108,23 +115,26 @@ Unter UEFI gehören die Interrupts der Firmware. Was ein Programm bekommen kann,
 Timer-Interrupt heraus, auf der Prioritätsstufe `TPL_CALLBACK`. Das Programm bittet um alle
 2 ms; wie oft es wirklich kommt, hängt vom Timer der Firmware ab und steht am Ende in den
 Meldungen. Bei OVMF sind es 100 Aufrufe pro Sekunde, auf dem Gigabyte-Board des Haswell nur 18:
-Dessen Firmware lässt ihren Timer mit den 18,2 Hz des alten PC-BIOS laufen. Die Funktion `tick` macht dasselbe wie Timer 0 unter DOS: Hat der
-HD-Audio-Strom einen Block verlassen, mischt sie den nächsten hinein (`block_done` aus
-`play.rs`).
+Dessen Firmware lässt ihren Timer mit den 18,2 Hz des alten PC-BIOS laufen. Die Funktion `tick`
+macht dasselbe wie Timer 0 unter DOS: Hat der HD-Audio-Strom einen Block verlassen, mischt sie
+den nächsten hinein (`block_done` aus `play.rs`).
 
 Weil ein Timer-Event seltener und unregelmäßiger kommen kann als Timer 0, spielt der Strom unter
-UEFI aus vier Blöcken statt zwei Hälften: 93 ms bei 44,1 kHz. Auf dem Haswell war das nötig: Mit
-zwei Hälften (46 ms) hätte der Strom zwischen zwei Aufrufen im Abstand von 55 ms alte Daten
-wiederholt; mit vier Blöcken bleiben nach dem Verlassen eines Blocks 70 ms, bis er wieder dran
-ist. `dos/hda.rs` nimmt die Zahl der
-Blöcke von der Plattform (`HDA_BLOCKS`); die Uhr der Anzeige rechnet in `audio_ms` mit beliebig
-vielen Blöcken. Der Renderer hält acht Slots und sucht den zur Uhrzeit passenden, deshalb macht
-der größere Vorlauf beim Mischen nichts aus.
+UEFI aus acht Blöcken statt zwei Hälften: 186 ms bei 44,1 kHz. Die erste Fassung hatte vier
+(93 ms). Auf dem Haswell reichte das gerade: Mit zwei Hälften (46 ms) hätte der Strom zwischen
+zwei Aufrufen im Abstand von 55 ms alte Daten wiederholt, mit vier Blöcken blieben nach dem
+Verlassen eines Blocks 70 ms, bis er wieder dran war. Damit der Ton nicht allein am Takt der
+Firmware hängt, sieht außerdem die Hauptschleife nach (`poll_now`): vor und nach jedem Bild,
+beim Warten auf die nächste 1/70 Sekunde und beim Kopieren nach jeweils 256 Zeilen.
+`dos/hda.rs` nimmt die Zahl der Blöcke von der Plattform (`HDA_BLOCKS`); die Uhr der Anzeige
+rechnet in `audio_ms` mit beliebig vielen Blöcken. Der Renderer hält acht Slots und sucht den
+zur Uhrzeit passenden, deshalb macht der größere Vorlauf beim Mischen nichts aus.
 
 Wo DOS mit `cli` den Interrupt aussperrt (beim Umsetzen der Song-Position oder beim Abholen
 eines Blocks für den Renderer), hebt die UEFI-Schicht die eigene Prioritätsstufe auf
-`TPL_CALLBACK` an (`RaiseTPL`); die Firmware hält das Timer-Event so lange zurück. Der
-SSE-Zustand des Hauptprogramms ist im Timer-Event sicher: Die Firmware rettet ihn im Interrupt.
+`TPL_CALLBACK` an (`RaiseTPL`); die Firmware hält das Timer-Event so lange zurück. Genauso
+schützt sich `poll_now`. Der SSE-Zustand des Hauptprogramms ist im Timer-Event sicher: Die
+Firmware rettet ihn im Interrupt.
 
 Speicher, den der HD-Audio-Controller liest (Befehlsringe, Beschreibungsliste, Puffer), holt
 das Programm mit `AllocatePages` unterhalb von 4 GB, weil der Treiber 32-Bit-Adressen in die
@@ -139,24 +149,47 @@ so viele Blöcke, wie seit dem Start fällig sind, in einen Puffer, den niemand 
 
 ## Der Weg des Bildes
 
-Der Renderer zeichnet wie unter DOS 320 × 200 Pixel in RGBA. GOP bietet die Modi des
-Bildschirms an, oft die eigene Auflösung des Monitors und ein paar kleinere. Das Programm wählt
-den kleinsten Modus mit mindestens 640 × 400 Pixeln, meist 640 × 480, und vergrößert das Bild
-um einen ganzen Faktor (dort zweifach), mittig mit schwarzem Rand. Ein kleiner Modus heißt
-wenig zu schreiben; wie schnell der Framebuffer beschreibbar ist, legt die Firmware fest, und
-ungepuffert schreibt sich ein großer Modus langsam. Mit `/G` bleibt der Modus der Firmware, und
-das Bild wird so groß, wie es passt (bis achtfach).
+GOP bietet die Modi des Bildschirms an, oft die eigene Auflösung des Monitors und ein paar
+kleinere. Das Programm nimmt 1920 × 1080, wenn die Firmware den Modus anbietet, sonst den
+größten, den der Renderer füllen kann (höchstens 1920 Pixel breit und 1920 × 1200 Pixel groß),
+und zeichnet in dieser Größe. Die Schrift wird so groß wie in einem Browser bei 100 % auf einem
+Full-HD-Schirm. Mit `/G` bleibt der Modus der Firmware; ist er größer, etwa 3840 × 2160,
+zeichnet der Renderer die Hälfte (oder ein Drittel …) und das Programm vergrößert ganzzahlig.
+Mit `/L` zeichnet der Renderer 320 × 200 wie unter DOS, im kleinsten Modus von mindestens
+640 × 400, meist 640 × 480 mit zweifach vergrößertem Bild.
 
-`present` geht in zwei Schritten vor. Zuerst rechnet es jedes Pixel ins Format des Bildschirms
-um (Bytes R, G, B oder B, G, R) und vergleicht es mit dem, was schon auf dem Schirm steht; pro
-Zeile merkt es sich die erste und letzte geänderte Spalte. In der Benchmark-Tabelle ist das die
-Spalte PAL. Dann wartet es im normalen Spiel bis zur nächsten 1/70 Sekunde, wie DOS auf den
-Strahlrücklauf, und schreibt nur die geänderten Zeilenstücke vergrößert in den Framebuffer
-(Spalte VGA). Einen Strahlrücklauf, auf den man warten könnte, kennt GOP nicht.
+`present` geht in zwei Schritten vor. Zuerst sucht es in jeder Zeile das Stück, das sich seit
+dem letzten Bild geändert hat: Es vergleicht das neue Bild mit einer Kopie des letzten, je zwei
+Pixel auf einmal, von links bis zum ersten Unterschied und von rechts bis zum letzten, und
+übernimmt das Stück dazwischen in die Kopie. In der Benchmark-Tabelle ist das die Spalte PAL;
+in Full HD heißt das 16 MB lesen, im Testrahmen 1,5 bis 3 ms. Dann wartet es im normalen Spiel bis zur
+nächsten 1/70 Sekunde, wie DOS auf den Strahlrücklauf; einen Strahlrücklauf, auf den man warten
+könnte, kennt GOP nicht. Zuletzt rechnet es die geänderten Stücke ins Pixelformat des
+Bildschirms um (Bytes R, G, B oder B, G, R), vergrößert sie, falls nötig, und schreibt sie in
+den Framebuffer (Spalte VGA).
 
-Manche Firmware bietet keinen Framebuffer an oder nur eines mit eigenen Bitmasken. Dann
-schreibt das Programm die vergrößerten Zeilenstücke in einen Zwischenpuffer und lässt sie von
-der Kopierfunktion `Blt` der Firmware auf den Schirm bringen.
+**Write-Combining.** Die Firmware lässt den Framebuffer ungepuffert: Jeder Schreibzugriff geht
+einzeln über den Bus. Auf dem Haswell dauerte so ein Megabyte 8,2 ms; ein Full-HD-Bild (8 MB)
+bräuchte über 60 ms. Mit Write-Combining sammelt der Prozessor die Schreibzugriffe in
+Puffern und schickt sie als ganze Bursts. Betriebssysteme stellen das für den Framebuffer
+selbst ein; unter UEFI macht es das Programm, über die MTRR des Prozessors (Memory Type Range
+Registers). Ein variables MTRR beschreibt einen Speicherbereich, dessen Größe eine Zweierpotenz
+ist und der auf diese Größe ausgerichtet sein muss, und gibt ihm einen Speichertyp.
+`framebuffer_wc` sucht ein freies MTRR, prüft, dass kein anderes den Bereich schon abdeckt
+(zwei überlappende MTRR mit Typ ungepuffert und Write-Combining ergeben ungepuffert), und
+setzt den Bereich auf Write-Combining: bei 1920 × 1080 die 8 MB ab dem Anfang des Framebuffers.
+Die Schreibroutine `rt_mtrr_write` hält sich an das Rezept aus Intels Handbuch: Interrupts aus,
+Caches aus und geleert, MTRR aus, schreiben, wieder leeren, MTRR und Caches an. Am Ende gibt
+`screen_done` dem MTRR seinen alten Wert zurück. Geht es nicht (kein freies MTRR, falsche
+Ausrichtung), steht der Grund in den Meldungen, und das Bild bleibt ungepuffert.
+
+Auch das Schreiben selbst ist bedacht: Eine einfache Kopierschleife verwandelt der Compiler in
+`memcpy`, und das kopiert mit `rep movsb`, in ungepufferten Speicher Byte für Byte. `rt_copy32`
+schreibt deshalb immer 8 Bytes auf einmal.
+
+Manche Firmware bietet keinen Framebuffer an oder nur einen mit eigenen Bitmasken. Dann
+schreibt das Programm die Zeilenstücke in einen Zwischenpuffer und lässt sie von der
+Kopierfunktion `Blt` der Firmware auf den Schirm bringen.
 
 Am Ende stellt das Programm den alten Modus wieder her, löscht die Textkonsole und gibt dort
 seine Meldungen aus.
@@ -185,13 +218,16 @@ zweifach.
 **Testrahmen ohne Firmware (`uefi/harness.c`).** `uefi/build.sh harness` übersetzt denselben
 Rust-Code zusätzlich für Linux und verbindet ihn mit einem C-Programm, das die Firmware spielt:
 Speicher, Prioritätsstufen, ein Timer-Event über ein Signal (standardmäßig alle 10 ms wie
-OVMF), `Stall`, Textkonsole, GOP mit Framebuffer oder nur `Blt`, Gerätepfad und ein
-Dateisystem auf einem Linux-Ordner. Tasten kommen nach Fahrplan. Mit `-a` gibt es zusätzlich
+OVMF, mit `-t 55000` so selten wie auf dem Haswell), `Stall`, Textkonsole, GOP mit beliebigen
+Modi und Framebuffer oder nur `Blt`, Gerätepfad, ein Dateisystem auf einem Linux-Ordner und die
+MTRR als Tabelle, aus der sich das Programm ein freies nehmen darf und die es am Ende so
+zurücklassen muss, wie es sie vorgefunden hat. Tasten kommen nach Fahrplan. Mit `-a` gibt es zusätzlich
 einen HD-Audio-Controller mit Konfigurationsraum, Registern, Befehlsringen und einem kleinen
 Codec (DAC 2 an Line-Out 3, wie QEMUs `hda-output`). Sein Ausgabestrom „spielt“ den Puffer in
 Echtzeit ab, schreibt ihn auf Wunsch als WAV und zählt Blöcke, die zweimal unverändert
 drankommen, also nicht rechtzeitig nachgemischt wurden. Der Testrahmen prüft das Bild
-(schwarzer Rand, gleichmäßig vergrößerte Pixel, nicht einfarbig) und den Ton (DAC auf Strom 1,
+(Größe laut Meldungen, schwarzer Rand, gleichmäßig vergrößerte Pixel, nicht einfarbig), die MTRR
+und den Ton (DAC auf Strom 1,
 Line-Out an, gleiche Formate, genug Klang, kein Block doppelt). Was er abspielt, korreliert mit
 dem nativen Gleitkomma-Rendern des Songs zu 0,9995.
 
@@ -213,8 +249,9 @@ uefi/out/harness /tmp/vol -c 'x.efi /T8' -a -w /tmp/hda.wav -k '2000:v,4000:v' -
 ## Auf dem Haswell
 
 Der erste echte PC war der Core i7-4770 (Haswell, 2013) mit Gigabyte-Board, auf dem auch die
-DOS-Edition läuft. Gestartet über den „UEFI:“-Eintrag im Boot-Menü, spielte das Programm auf
-Anhieb mit Ton:
+DOS-Edition läuft, damals noch mit der ersten Fassung (320 × 200, gerechnet wie unter DOS,
+vier Blöcke, ohne Write-Combining). Gestartet über den „UEFI:“-Eintrag im Boot-Menü, spielte
+das Programm auf Anhieb mit Ton:
 
 ```
 HD Audio at 00:1B.0 (8086:8C20): codecs 0004, codec 2 (10EC:0899), 44100 Hz, 14<0C<02 1B<0C<02
@@ -227,14 +264,18 @@ Der Codec ist derselbe Realtek ALC898 mit denselben Wegen wie unter DOS. Der Ben
 schnell, weil die Kopie praktisch wegfällt. Mandelbrot-Zoom und See dagegen bremst der
 Framebuffer, den die Firmware ungepuffert lässt: 8,2 ms für ein vollständig geändertes Bild
 (1 MB). Der Vergleich im Einzelnen steht in [PENTIUM.md](PENTIUM.md#derselbe-haswell-unter-uefi).
+Aus diesem Lauf stammen die acht Blöcke, das Nachsehen aus der Hauptschleife und das
+Write-Combining der heutigen Fassung; die Full-HD-Fassung selbst ist auf dem Haswell noch nicht
+gelaufen.
 
 ## Grenzen
 
-* Die Firmware lässt den Framebuffer ungepuffert. Write-Combining (über die MTRR oder die
-  Seitentabellen) oder breitere Schreibzugriffe würden Mandelbrot-Zoom und See beschleunigen.
-* Die Spalte 70HZ des Benchmarks rechnet wie unter DOS mit ganzen Bildwechseln, obwohl die
-  UEFI-Fassung keinen Strahlrücklauf abwartet; bei Bildern über 14,3 ms unterschätzt sie das
-  normale Abspielen.
+* Write-Combining braucht ein freies MTRR und einen Framebuffer, der auf die nächste
+  Zweierpotenz über seiner Größe ausgerichtet ist. Sonst bleibt er ungepuffert, und Full HD wird
+  langsam. Das MTRR deckt diese ganze Zweierpotenz ab, also auch ein Stück Grafikspeicher hinter
+  dem sichtbaren Bild.
+* Bei einem Absturz bleibt das MTRR bis zum nächsten Neustart auf Write-Combining. Für den
+  Framebuffer schadet das nicht.
 * Secure Boot muss ausgeschaltet sein; das Programm ist nicht signiert.
 * Stürzt das Programm ab, zeigt die Firmware ihre eigene Meldung und bleibt stehen. Anders als
   unter DOS hält dann niemand den HD-Audio-Strom an, und er wiederholt seinen Puffer.

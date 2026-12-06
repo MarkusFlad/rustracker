@@ -343,7 +343,7 @@ Edition fragt Rust nach der Szene (`vis_bench_tick`, `vis_bench_view`) und zeich
 | **WebAssembly** | Build mit `cargo` für `wasm32-unknown-unknown` **und** über `preview/minicore.rs`. Der zweite Build stellt sicher, dass die Bibliothek weiterhin nur den Sprachkern nutzt. Dazu kommt der Mandelbrot-SIMD-Kern (`mandel.wasm`). Danach laufen in Node `tests/wasm_smoke.mjs` (Exporte, Laden, Klang, FFT, Vergleich mit dem nativen Rendern auf ±2 LSB) und `tests/vis_smoke.mjs` (Framebuffer-Renderer, mit und ohne SIMD-Kern). Zum Schluss werden die Skripte beider Seiten geprüft und die Website als Artefakt `site` gebaut. |
 | **Songs** | Erzeugt die beiden eigenen Songs neu aus `songs/*.py` und prüft, dass der Rust-Player sie abspielt |
 | **Video** | Nicht bei Pull Requests: rendert das Promo-Video mit `tools/promo/make_video.sh` (siehe unten) und stellt es als Artefakt `video` bereit |
-| **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (ohne Ton, mit nachgebildetem HD Audio, nur mit `Blt`, langsamer Firmware-Timer, Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
+| **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (Full HD ohne Ton, mit nachgebildetem HD Audio und einem Firmware-Timer von 18 Hz, 320 × 200 nur mit `Blt`, 4K-Schirm mit belegtem MTRR, Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
 | **DOS** | Baut die DOS-Edition (`dos/build.sh`), lässt sie im Linux-Testrahmen ohne Hardware durch alle Ansichten laufen (`dos/selftest_check.py`), spielt sie in DOSBox mit Sound Blaster 16 ab (`dos/dosbox_test.sh`: 8 s mit dynamischem, 30 s mit normalem CPU-Kern, mit Screenshots, dazu ein Benchmark mit 3 s pro Szene; noch nicht blockierend) und packt ZIP, Seite und Bilder als Artefakt `dos` |
 | **Pages** | Nur bei Push auf den Standard-Branch (`main` oder `master`): veröffentlicht beide Editionen mit „Neon Techno“ auf GitHub Pages (klassisch unter `/`, Framebuffer unter `/fb/`), das Promo-Video unter `/video/` und die DOS-Edition unter `/dos/`, mit der UEFI-Edition daneben |
 
@@ -424,15 +424,17 @@ jedem Push in DOSBox (siehe [Continuous Integration](#continuous-integration)).
 ## UEFI-Edition (`uefi/`)
 
 Heutige PCs starten oft kein DOS mehr, weil ihrer UEFI-Firmware das Kompatibilitätsmodul (CSM)
-fehlt. Für sie gibt es dasselbe Programm als UEFI-Anwendung: `BOOTX64.EFI` auf einem
-FAT-formatierten USB-Stick, im Boot-Menü des PCs als „UEFI: …“ zu wählen. Renderer,
-Festkomma-Mischer, Hauptschleife, Benchmark und HD-Audio-Treiber sind die der DOS-Edition
-(`--cfg dos`, `dos/play.rs`, `dos/hda.rs`); nur die Schicht darunter ist neu:
+fehlt. Für sie gibt es den Rustracker als UEFI-Anwendung: `BOOTX64.EFI` auf einem
+FAT-formatierten USB-Stick, im Boot-Menü des PCs als „UEFI: …“ zu wählen. Er zeichnet in der
+Auflösung des Bildschirms, am liebsten in Full HD (1920 × 1080). Hauptschleife,
+Festkomma-Mischer, Benchmark und HD-Audio-Treiber sind die der DOS-Edition (`dos/play.rs`,
+`dos/hda.rs`), der Renderer der des Browsers mit Platz für 1920 × 1200 Pixel (`--cfg uefi`);
+neu ist die Schicht darunter:
 
 | Datei | Aufgabe |
 |---|---|
-| `uefi/uefi.rs` | Tabellen der Firmware; ein Timer-Event fragt den HD-Audio-Strom (vier Blöcke) ab und mischt nach; Bild über das Graphics Output Protocol, ganzzahlig vergrößert, nur geänderte Pixel; Tastatur der Firmware, übersetzt in die Scancodes der DOS-Edition; Song und `RTRACK.CFG` vom Stick, `RTRACK.LOG` und `BENCH.TXT` dorthin |
-| `uefi/rt64.asm` | `memcpy` und Co., Ports, Gerätespeicher, Zeitstempelzähler (64 Bit, Aufrufkonvention von Microsoft) |
+| `uefi/uefi.rs` | Tabellen der Firmware; ein Timer-Event und die Hauptschleife fragen den HD-Audio-Strom (acht Blöcke) ab und mischen nach; Bild über das Graphics Output Protocol in 1920 × 1080 (sonst im größten passenden Modus), nur geänderte Pixel, Framebuffer über ein MTRR auf Write-Combining; Tastatur der Firmware, übersetzt in die Scancodes der DOS-Edition; Song und `RTRACK.CFG` vom Stick, `RTRACK.LOG` und `BENCH.TXT` dorthin |
+| `uefi/rt64.asm` | `memcpy` und Co., Ports, Gerätespeicher, Zeitstempelzähler, CPUID, MTRR, Kopieren in den Framebuffer (64 Bit, Aufrufkonvention von Microsoft) |
 | `uefi/rtrack.rs` | Crate-Wurzel, übersetzt für `x86_64-pc-windows-msvc` (PE/COFF wie UEFI, mit SSE) und mit `lld-link` zur EFI-Anwendung verbunden |
 | `uefi/harness.c` | Linux-Testprogramm, das die Firmware spielt, mit nachgebildetem HD-Audio-Controller |
 | `uefi/qemu_test.sh` | Start in QEMU mit der OVMF-Firmware und HD Audio (in der CI) |
@@ -442,23 +444,25 @@ Bauen (braucht `nasm` und `lld-link` aus LLVM; für den Testrahmen einen C-Compi
 ```sh
 uefi/build.sh harness                                   # -> uefi/out/BOOTX64.EFI, NEON.MOD, harness
 mkdir -p /tmp/vol/EFI/BOOT && cp uefi/out/BOOTX64.EFI uefi/out/NEON.MOD /tmp/vol/EFI/BOOT/
-uefi/out/harness /tmp/vol -c 'x.efi /T8' -a -o /tmp/bild.ppm   # 8 s mit HD Audio, letztes Bild
+uefi/out/harness /tmp/vol -c 'x.efi /T8' -a -o /tmp/bild.ppm   # 8 s Full HD mit HD Audio, letztes Bild
 uefi/package.sh /tmp/uefi-site                          # rtrack-uefi.zip
 ```
 
 Ohne Song spielt es `NEON.MOD` neben `BOOTX64.EFI`; einen anderen Song und Optionen nennt man in
 `RTRACK.CFG` im selben Ordner oder auf der Kommandozeile der UEFI-Shell. `/B` startet den
-Benchmark, `/G` behält den Bildschirmmodus der Firmware (sonst der kleinste mit mindestens
-640 × 400, meist 640 × 480 mit zweifach vergrößertem Bild), `/N` spielt ohne Ton. Tasten wie
-in der DOS-Edition, alle Ansichten sind dabei. Secure Boot muss aus sein, das Programm ist nicht
+Benchmark, `/G` behält den Bildschirmmodus der Firmware (ein zu großer wie 3840 × 2160 wird in
+halber Auflösung gezeichnet und vergrößert), `/L` zeichnet 320 × 200 wie unter DOS und
+vergrößert es, `/N` spielt ohne Ton. Tasten wie in der DOS-Edition, alle Ansichten sind dabei. Secure Boot muss aus sein, das Programm ist nicht
 signiert. Die Kurzanleitung steht in `uefi/README.TXT`, den Aufbau beschreibt
 [docs/UEFI.md](docs/UEFI.md).
 
-**Auf echter Hardware getestet:** Core i7-4770 (Haswell, 2013) mit Gigabyte-Board, gestartet über den
-„UEFI:“-Eintrag im Boot-Menü, mit Ton über HD Audio (Realtek ALC898). Der Benchmark
-erreicht dort 620,7 statt 270,4 unter DOS: Der Renderer rechnet als x86-64-Code schneller, und Ansichten mit wenigen
-geänderten Pixeln kopieren fast nichts; nur Mandelbrot-Zoom und See bremst der ungepufferte Framebuffer
-([Vergleich](docs/PENTIUM.md#derselbe-haswell-unter-uefi)).
+**Auf echter Hardware getestet:** Die erste Fassung, die noch wie DOS in 320 × 200 rechnete, lief auf einem
+Core i7-4770 (Haswell, 2013) mit Gigabyte-Board, gestartet über den „UEFI:“-Eintrag im Boot-Menü, mit Ton über
+HD Audio (Realtek ALC898). Ihr Benchmark erreichte dort 620,7 statt 270,4 unter DOS: Der Renderer rechnet als
+x86-64-Code schneller, und Ansichten mit wenigen geänderten Pixeln kopieren fast nichts; nur Mandelbrot-Zoom und
+See bremste der ungepufferte Framebuffer ([Vergleich](docs/PENTIUM.md#derselbe-haswell-unter-uefi)). Daraus
+entstanden Write-Combining und der größere Tonpuffer der Full-HD-Fassung, die auf echter Hardware noch nicht
+gelaufen ist.
 
 ## Promo-Video
 

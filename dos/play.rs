@@ -16,6 +16,8 @@
 //! * `volume_stride() -> u32` and `volume_hw(v) -> bool`: how many of our steps one volume
 //!   key changes, and setting step `v` on the hardware (false: none, then the mixing does).
 //! * `details_title()` and `details_legend()`: the platform's lines of the benchmark details.
+//! * `RETRACE`: true if normal play waits for the vertical retrace (the 70HZ column of the
+//!   benchmark details then counts whole refreshes).
 //! * `irq_disable()`, `irq_enable()`: keep the sound "interrupt" out (the Sound Blaster's or
 //!   the timer's in DOS, the timer event in UEFI).
 //! * `peek32`, `poke32`, `rt_tsc` and `phys`, and the HD Audio driver (dos/hda.rs).
@@ -28,9 +30,14 @@ use crate::vis_bench::{BENCH_N, SC_CUBE, SC_NAMES};
 
 /// Frames per block of the output buffer = one renderer slot.
 pub(super) const BLOCK: u32 = 1024;
-/// Size of the frames the renderer draws (VGA mode 13h).
+/// Size of the frames the renderer draws in VGA mode 13h.
 pub(super) const SW: i32 = 320;
 pub(super) const SH: i32 = 200;
+/// Size of the frames the renderer draws (320 x 200 unless the platform sets another), and
+/// framebuffer pixels per CSS pixel (sets the size of the text).
+pub(super) static mut FRAME_W: i32 = SW;
+pub(super) static mut FRAME_H: i32 = SH;
+pub(super) static mut FRAME_CSS: f64 = 0.5;
 /// Added to the code of an extended key by `next_key` (E0h prefix in set 1).
 pub(super) const KEY_EXT: i32 = 0x100;
 
@@ -224,7 +231,7 @@ pub(super) unsafe fn main_loop() -> bool {
         {
             return false;
         }
-        let fb = vis_frame(now, SW, SH, 0.5) as usize;
+        let fb = vis_frame(now, FRAME_W, FRAME_H, FRAME_CSS) as usize;
         let c3 = tsc();
         if first {
             vis_set_fine(0); // coarse voxels (the renderer sets its defaults on the first frame)
@@ -313,11 +320,16 @@ pub(super) unsafe fn bench_detail(
     BD[b + BD_VGA] += t_vga;
     BD[b + BD_SND] += snd;
     BD[b + BD_ALL] += t_all;
-    // waiting for the retrace rounds every frame up to whole refreshes of 1/70 s
+    // waiting for the retrace rounds every frame up to whole refreshes of 1/70 s; without
+    // it, a frame takes at least 1/70 s
     let period = 1000.0 / 70.086;
-    let n = (ms / period) as u32;
-    let n = if (n as f64) * period < ms { n + 1 } else { n };
-    BD[b + BD_QMS] += (if n < 1 { 1 } else { n }) as f64 * period;
+    if RETRACE {
+        let n = (ms / period) as u32;
+        let n = if (n as f64) * period < ms { n + 1 } else { n };
+        BD[b + BD_QMS] += (if n < 1 { 1 } else { n }) as f64 * period;
+    } else {
+        BD[b + BD_QMS] += if ms < period { period } else { ms };
+    }
     BD[b + BD_FR] += 1.0;
 }
 

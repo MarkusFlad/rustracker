@@ -42,6 +42,8 @@ use hda::*;
 pub(crate) mod play;
 use play::*;
 
+/// Normal play waits for the vertical retrace (see `bench_detail` in dos/play.rs).
+const RETRACE: bool = true;
 /// Blocks in the HD Audio stream's buffer: two halves, as with the Sound Blaster.
 const HDA_BLOCKS: u32 = 2;
 

@@ -663,8 +663,9 @@ Zähler, umgerechnet mit der Abspielposition.
 ### Derselbe Haswell unter UEFI
 
 Auf demselben PC läuft auch die [UEFI-Edition](UEFI.md), direkt von der Firmware gestartet,
-mit Ton über denselben Codec. Renderer, Festkomma-Mischer und Benchmark sind dieselben wie unter
-DOS; anders sind der Befehlssatz (x86-64 mit SSE2 statt 32 Bit mit x87) und der Weg des Bildes
+mit Ton über denselben Codec. Gemessen haben wir ihre erste Fassung, die noch genau wie DOS in
+320 × 200 rechnete (die heutige zeichnet in Full HD). Renderer, Festkomma-Mischer und Benchmark
+waren dieselben wie unter DOS; anders sind der Befehlssatz (x86-64 mit SSE2 statt 32 Bit mit x87) und der Weg des Bildes
 (Framebuffer der Firmware mit 640 × 480, das Bild zweifach vergrößert, nur geänderte Pixel,
 statt VGA-Speicher bei A0000h).
 
@@ -697,9 +698,11 @@ Zwei Dinge ziehen in entgegengesetzte Richtungen:
   Deshalb ist der See unter UEFI langsamer als unter DOS.
 
 Beim normalen Abspielen schaffen alle Ansichten außer dem Mandelbrot-Zoom die vollen 70 Bilder
-pro Sekunde. Die Spalte 70HZ rechnet dabei wie unter DOS mit ganzen Bildwechseln; ohne
-Strahlrücklauf, auf den die UEFI-Fassung warten könnte, käme der Mandelbrot-Zoom mit knapp
-19 ms pro Bild eher auf gut 50 als auf 38 Bilder pro Sekunde.
+pro Sekunde. Die Spalte 70HZ rechnete in dieser Fassung noch wie unter DOS mit ganzen
+Bildwechseln; ohne Strahlrücklauf, auf den die UEFI-Fassung warten könnte, kam der
+Mandelbrot-Zoom mit knapp 19 ms pro Bild eher auf gut 50 als auf 38 Bilder pro Sekunde. Die
+heutige Fassung rechnet die Spalte so. Der ungepufferte Framebuffer hat außerdem zum
+Write-Combining der heutigen Fassung geführt, ohne das Full HD nicht flüssig liefe.
 
 ---
 
@@ -959,7 +962,7 @@ DEMO SCENE     0.0   0.1   0.1   1.8   0.1  70.1
 CUBE DRAW: FACES   0.6  MANDELBROT   1.5  FILL   0.2
 ```
 
-### Der Haswell unter UEFI: BOOTX64.EFI, HD Audio mit 44,1 kHz, 640 × 480 (Bild zweifach vergrößert)
+### Der Haswell unter UEFI: erste Fassung von BOOTX64.EFI, HD Audio mit 44,1 kHz, 640 × 480 (Bild zweifach vergrößert)
 
 ```
 RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200

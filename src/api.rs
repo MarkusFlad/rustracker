@@ -17,10 +17,10 @@ use crate::replayer::{Player, MAX_CH};
 use crate::vis::Vis;
 
 /// Largest MOD file that can be loaded (bytes).
-#[cfg(not(dos))]
+#[cfg(not(any(dos, uefi)))]
 pub const MOD_CAPACITY: usize = 4 * 1024 * 1024;
-/// The DOS build loads songs in place ([`mp_load_ptr`]) and needs no copy buffer.
-#[cfg(dos)]
+/// The DOS and UEFI builds load songs in place ([`mp_load_ptr`]) and need no copy buffer.
+#[cfg(any(dos, uefi))]
 pub const MOD_CAPACITY: usize = 4;
 /// Most frames one `mp_render` call produces.
 pub const MAX_FRAMES: usize = 4096;
@@ -113,13 +113,14 @@ pub extern "C" fn mp_render(frames: usize) -> *const f32 {
     mix as *const f32
 }
 
-/// DOS build: the fixed-point mix (see `Player::render_int`).
-#[cfg(dos)]
+/// DOS and UEFI builds: the fixed-point mix (see `Player::render_int`).
+#[cfg(any(dos, uefi))]
 static mut MIX_I: [i32; 2 * MAX_FRAMES] = [0; 2 * MAX_FRAMES];
 
-/// DOS build: like [`mp_render`], but mixed in fixed point: interleaved stereo with full
-/// scale at ±32768, not clamped. The channel signals are in [`mp_channels_ptr`] as usual.
-#[cfg(dos)]
+/// DOS and UEFI builds: like [`mp_render`], but mixed in fixed point: interleaved stereo
+/// with full scale at ±32768, not clamped. The channel signals are in [`mp_channels_ptr`] as
+/// usual.
+#[cfg(any(dos, uefi))]
 #[no_mangle]
 pub extern "C" fn mp_render_int(frames: usize) -> *const i32 {
     let n = if frames > MAX_FRAMES {

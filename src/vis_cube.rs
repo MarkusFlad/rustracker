@@ -483,22 +483,23 @@ fn fill_span(
     }
 }
 
-/// Time stamp for the cube's part of the DOS benchmark details (0 elsewhere).
+/// Time stamp for the cube's part of the benchmark details of the DOS and UEFI editions (0
+/// elsewhere).
 #[inline(always)]
 fn stamp() -> f64 {
-    #[cfg(dos)]
+    #[cfg(any(dos, uefi))]
     unsafe {
         crate::tsc()
     }
-    #[cfg(not(dos))]
+    #[cfg(not(any(dos, uefi)))]
     0.0
 }
 
-/// Adds the cycles since `t` to part `i` of the cube's breakdown in the DOS benchmark
-/// details (0 textures, 1 Mandelbrot face, 2 filling the cube) and returns a new stamp.
+/// Adds the cycles since `t` to part `i` of the cube's breakdown in the benchmark details
+/// of the DOS and UEFI editions (0 textures, 1 Mandelbrot face, 2 filling the cube) and returns a new stamp.
 #[inline(always)]
 fn lap(i: usize, t: f64) -> f64 {
-    #[cfg(dos)]
+    #[cfg(any(dos, uefi))]
     {
         let n = stamp();
         unsafe {
@@ -506,7 +507,7 @@ fn lap(i: usize, t: f64) -> f64 {
         }
         n
     }
-    #[cfg(not(dos))]
+    #[cfg(not(any(dos, uefi)))]
     {
         let _ = i;
         t

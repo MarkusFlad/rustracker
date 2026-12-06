@@ -1,7 +1,8 @@
 ; Runtime of the UEFI build (uefi/build.sh), in the Microsoft x64 calling convention that
-; UEFI uses (arguments in rcx, rdx, r8, r9; result in rax or xmm0; rdi and rsi are saved
-; by the callee): the memory functions the compiler calls, port I/O, memory accesses the
-; compiler must not optimise away (device registers) and the time stamp counter.
+; UEFI uses (arguments in rcx, rdx, r8, r9; result in rax or xmm0; rbx, rdi and rsi are
+; saved by the callee): the memory functions the compiler calls, port I/O, memory accesses
+; the compiler must not optimise away (device registers), the time stamp counter, CPUID,
+; model-specific registers and the MTRR for the framebuffer, and copying into it.
 ; The Linux test harness (uefi/harness.c) provides the same functions in C.
 bits 64
 default rel
@@ -10,7 +11,7 @@ section .text
 global memcpy, memmove, memset, memcmp, bcmp
 global inb, outb, inl, outl
 global peek8, peek16, peek32, poke8, poke16, poke32
-global rt_tsc, __chkstk
+global rt_tsc, rt_rdmsr, rt_cpuid, rt_mtrr_write, rt_copy32, __chkstk
 
 memcpy:                         ; (dst, src, n) -> dst
     mov rax, rcx
@@ -128,6 +129,102 @@ rt_tsc:                         ; () -> clock cycles since reset, as a double
     shl rdx, 32
     or rax, rdx
     cvtsi2sd xmm0, rax
+    ret
+
+rt_rdmsr:                       ; (msr) -> 64-bit value of a model-specific register
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    ret
+
+rt_cpuid:                       ; (leaf, out) -> out[0..4] = eax, ebx, ecx, edx
+    push rbx
+    mov r8, rdx
+    mov eax, ecx
+    xor ecx, ecx
+    cpuid
+    mov [r8], eax
+    mov [r8 + 4], ebx
+    mov [r8 + 8], ecx
+    mov [r8 + 12], edx
+    pop rbx
+    ret
+
+; (index, base, mask): writes variable MTRR `index` (MSRs 200h + 2 index and 201h + 2 index)
+; the way the Intel manual prescribes: interrupts off, caches off (CD) and flushed, MTRRs off,
+; write, flush again, MTRRs and caches back on
+rt_mtrr_write:
+    push rbx
+    pushfq
+    cli
+    mov r9, rcx
+    mov r10, rdx
+    mov r11, r8
+    mov rax, cr0
+    mov rbx, rax
+    or rax, 0x40000000          ; CD: no new cache lines
+    and rax, ~0x20000000        ; NW off
+    mov cr0, rax
+    wbinvd
+    mov rax, cr3                ; flush the TLB
+    mov cr3, rax
+    mov ecx, 0x2FF              ; IA32_MTRR_DEF_TYPE
+    rdmsr
+    push rdx
+    push rax
+    and eax, ~0x800             ; MTRRs off
+    wrmsr
+    lea ecx, [r9 * 2 + 0x200]   ; IA32_MTRR_PHYSBASEn
+    mov rax, r10
+    mov rdx, r10
+    shr rdx, 32
+    wrmsr
+    inc ecx                     ; IA32_MTRR_PHYSMASKn
+    mov rax, r11
+    mov rdx, r11
+    shr rdx, 32
+    wrmsr
+    wbinvd
+    mov rax, cr3
+    mov cr3, rax
+    pop rax
+    pop rdx
+    mov ecx, 0x2FF              ; MTRRs back on
+    wrmsr
+    mov cr0, rbx
+    popfq
+    pop rbx
+    ret
+
+; (dst, src, n): copies n 32-bit pixels into the framebuffer with 8-byte stores. A plain
+; copy loop would become memcpy with rep movsb, which writes uncached memory byte by byte.
+rt_copy32:
+    test r8, r8
+    jz .done
+    test cl, 4                  ; destination on an 8-byte boundary?
+    jz .pairs
+    mov eax, [rdx]
+    mov [rcx], eax
+    add rcx, 4
+    add rdx, 4
+    dec r8
+.pairs:
+    mov r9, r8
+    shr r9, 1
+    jz .last
+.pair:
+    mov rax, [rdx]
+    mov [rcx], rax
+    add rcx, 8
+    add rdx, 8
+    dec r9
+    jnz .pair
+.last:
+    test r8, 1
+    jz .done
+    mov eax, [rdx]
+    mov [rcx], eax
+.done:
     ret
 
 ; called before functions with more than 4 KB of stack frame, which then move rsp

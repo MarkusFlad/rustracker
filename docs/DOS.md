@@ -400,7 +400,7 @@ der DMA-Zähler des Sound Blasters. Sie steht im Register `LPIB` des Datenstroms
 im DMA-Positionspuffer, in den der Controller die Positionen aller Datenströme schreibt; das
 Programm nimmt, was sich nach dem Start bewegt. Bewegt sich innerhalb von 100 ms keines von
 beiden, schreibt es die wichtigsten Register des Controllers in die Meldungen und spielt ohne
-Ton weiter. Die UEFI-Edition benutzt denselben Treiber, dort mit vier Blöcken statt zwei Hälften
+Ton weiter. Die UEFI-Edition benutzt denselben Treiber, dort mit acht Blöcken statt zwei Hälften
 und einem Timer-Event der Firmware statt Timer 0 ([UEFI.md](UEFI.md#der-weg-des-klangs)).
 
 Die Lautstärke regelt der Verstärker auf dem Weg, der dem DAC am nächsten liegt; beim Realtek
