@@ -48,7 +48,7 @@ Requirements
   * VGA
   * For sound: Sound Blaster 16 (22 kHz stereo, 16 bit; 44.1 kHz with /H) or
     Sound Blaster 2.0/Pro (22 kHz mono, 8 bit), or Intel HD Audio (44.1 kHz
-    stereo, 16 bit; new and so far only checked against one Realtek codec).
+    stereo, 16 bit; tested on one PC, with a Realtek ALC898).
     Without any of them it plays silently. The settings come from the BLASTER variable, e.g.
     SET BLASTER=A220 I5 D1 H5 T6; a Sound Blaster 16 also reports its IRQ and
     DMA itself.
@@ -61,7 +61,7 @@ Tested on a Pentium 133 with 96 MB RAM, a Hercules Dynamite 128 (PCI, Tseng
 ET6000) and a Sound Blaster 16 under MS-DOS 5.0 and in the MS-DOS mode of
 Windows 98.
 Also tested on a Core i7-4770 (Haswell, 2013) under FreeDOS with HIMEMX, where
-it plays without sound (no Sound Blaster) and draws almost every view at the
+it plays over HD Audio (Realtek ALC898) and draws almost every view at the
 full 70 frames per second.
 
 The program also runs in DOSBox: dosbox -conf dosbox.conf (included).

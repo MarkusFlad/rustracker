@@ -787,6 +787,7 @@ unsafe fn handle_key(code: u32, ext: bool) -> bool {
             poke32(&raw mut PAUSED, 0);
             vis_set_playing(1);
             vis_event(2);
+            vis_set_fine(0); // voxels always coarse, as at the start (R may have changed it)
         }
         return false;
     }

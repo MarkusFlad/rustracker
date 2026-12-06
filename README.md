@@ -371,7 +371,7 @@ Gleitkomma auf der x87-FPU). Dazu kommen ein paar hundert Zeilen DOS-Schicht:
 | `dos/stub.asm` | `RTRACK.COM`, 16-Bit-Lader: lädt `RTRACK.BIN` und den Song über XMS (oder INT 15h) in den Erweiterungsspeicher, reserviert den DMA-Puffer, schaltet VGA-Modus 13h ein und springt in den 32-Bit-Protected-Mode; danach stellt es Real Mode, Interrupt-Controller und Textmodus wieder her und zeigt die Meldungen des Programms |
 | `dos/entry.asm` | 32-Bit-Einstieg: Interrupt-Tabelle, Interrupt-Controller auf 20h–2Fh, FPU-Zustand im Interrupt sichern, Ports für Rust |
 | `dos/hda.rs` | Intel HD Audio ohne Sound Blaster: PCI-Suche, Reset, Befehlsringe CORB/RIRB, ein Ausgabestrom, dessen Position der Timer abfragt |
-| `src/hda_codec.rs` | Die Codec-Seite von HD Audio: Graph lesen, Weg vom DAC zu den analogen Buchsen suchen und einschalten (getestet gegen den Dump eines Realtek ALC898) |
+| `src/hda_codec.rs` | Die Codec-Seite von HD Audio: Graph lesen, Weg vom DAC zu den analogen Buchsen suchen und einschalten (getestet gegen den Dump eines Realtek ALC898 und auf diesem Rechner) |
 | `dos/dos.rs` | Sound Blaster 16 (22,05 kHz Stereo, 16 Bit; mit `/H` 44,1 kHz) oder 2.0/Pro (22 kHz Mono, 8 Bit) mit Auto-Init-DMA, gemischt im Interrupt; Tastatur; Umrechnung der RGBA-Bilder auf eine Palette, die dem Bild folgt (die 256 häufigsten Farben aus den 262 144 der VGA, die übrigen auf die nächstliegende abgebildet, ohne Dithering); Anzeige im Strahlrücklauf, mit `/X` im Mode X mit drei Bildseiten |
 | `dos/rt.asm` | `memcpy` und Co., die der Compiler aufruft |
 | `dos/rtrack.rs` | Crate-Wurzel: bindet `src/` mit `--cfg dos` ein (kleine Puffer, Linien in Festkomma statt vieler langsamer Gleitkomma-Umwandlungen) |
@@ -410,9 +410,9 @@ für den PC steht in `dos/README.TXT`.
 MS-DOS 5.0 und im MS-DOS-Modus von Windows 98. Alle Ansichten laufen; Oszilloskop und Spektrum
 ruckeln leicht, der See braucht beim ersten Aufruf ein paar Sekunden, die Demoszene-Effekte
 laufen, die Laufschrift aber weniger flüssig als im Emulator; Mandelbrot, Würfel und Voxel sind
-langsam. Außerdem auf einem Core i7-4770 (Haswell, 2013) unter FreeDOS, dort ohne Ton, weil
-heutige PCs keinen Sound Blaster haben: Der Benchmark ist dort 26-mal so schnell, die Ansichten
-laufen fast alle mit 70 Bildern pro Sekunde ([Vergleich](docs/PENTIUM.md#7-zum-vergleich-ein-haswell-von-2013)).
+langsam. Außerdem auf einem Core i7-4770 (Haswell, 2013) unter FreeDOS, mit Ton über Intel HD Audio und den
+Realtek ALC898 des Boards: Der Benchmark ist dort 30-mal so schnell, die Ansichten laufen fast alle mit 70 Bildern
+pro Sekunde ([Vergleich](docs/PENTIUM.md#7-zum-vergleich-ein-haswell-von-2013)).
 Daneben läuft die DOS-Edition bei
 jedem Push in DOSBox (siehe [Continuous Integration](#continuous-integration)).
 

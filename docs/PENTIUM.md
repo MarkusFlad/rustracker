@@ -599,62 +599,66 @@ Die folgenden Ideen sind geschätzt, nicht gemessen:
 
 ## 7. Zum Vergleich: ein Haswell von 2013
 
-Seit es den Betrieb ohne Ton gibt ([DOS.md](DOS.md#ohne-sound-blaster)), läuft die DOS-Edition
-auch auf heutigen PCs, die keinen Sound Blaster mehr haben. Gemessen haben wir auf einem
+Seit es den Betrieb ohne Sound Blaster gibt ([DOS.md](DOS.md#ohne-sound-blaster)), läuft die
+DOS-Edition auch auf heutigen PCs, mit Ton über Intel HD Audio. Gemessen haben wir auf einem
 **Intel Core i7-4770** (Haswell, 2013): vier Kerne mit acht Threads, 3,4 GHz (mit Turbo bis
-3,9 GHz), 8 MB L3-Cache, unter FreeDOS mit HIMEMX und ohne Speichermanager. Die Musik wird
-dabei genauso gemischt wie mit Ton, nur hört sie niemand; den Takt gibt der Timer des PC. Das
-Programm nutzt einen der acht Threads und nur Befehle, die schon der Pentium kannte: x87 für
-Gleitkomma, nichts von MMX, SSE oder AVX2, die der Prozessor alle hätte.
+3,9 GHz), 8 MB L3-Cache, unter FreeDOS mit HIMEMX und ohne Speichermanager, der Ton über den
+Realtek ALC898 des Boards mit 44,1 kHz. Das Programm nutzt einen der acht Threads und nur
+Befehle, die schon der Pentium kannte: x87 für Gleitkomma, nichts von MMX, SSE oder AVX2, die
+der Prozessor alle hätte.
 
 | Ansicht | Pentium 133 | Core i7-4770 | |
 |---|---|---|---|
-| Oszilloskop | 23,5 | 465,5 | ×20 |
-| Spektrum 2D | 26,6 | 496,6 | ×19 |
-| Spektrum 3D | 24,7 | 433,6 | ×18 |
-| Mandelbrot | 0,94 | 61,4 | ×65 |
-| Würfel | 4,92 | 235,9 | ×48 |
-| Voxel | 3,86 | 111,7 | ×29 |
-| See | 3,30 | 111,2 | ×34 |
-| Demoszene | 42,9 | 502,0 | ×12 |
-| **Gesamtwert** | 8,89 | 234,2 | ×26 |
+| Oszilloskop | 23,5 | 459,5 | ×20 |
+| Spektrum 2D | 26,6 | 485,4 | ×18 |
+| Spektrum 3D | 24,7 | 391,6 | ×16 |
+| Mandelbrot | 0,94 | 61,7 | ×66 |
+| Würfel | 4,92 | 227,1 | ×46 |
+| Voxel | 3,86 | 198,7 | ×51 |
+| See | 3,30 | 233,9 | ×71 |
+| Demoszene | 42,9 | 503,2 | ×12 |
+| **Gesamtwert** | 8,89 | 270,4 | ×30 |
 
-Der Gesamtwert steigt fast genau um das Verhältnis der Taktfrequenzen (×25). Das ist aber
-Zufall, denn die einzelnen Ansichten verhalten sich ganz verschieden:
+Der Gesamtwert steigt etwas stärker als die Taktfrequenz (×25). Die einzelnen Ansichten
+verhalten sich aber ganz verschieden:
 
 - **Die schnellen Ansichten hängen am Grafikspeicher.** Beim Oszilloskop, den Spektren und der
-  Demoszene braucht der Renderer 0,1 bis 0,3 ms pro Bild, das Kopieren in den VGA-Speicher aber
-  1,8 ms, also fast 90 % der Zeit. Auf dem Pentium 133 mit der Tseng ET6000 dauerte dieselbe
-  Kopie nur 0,9 bis 1,2 ms. Die ET6000 war für genau diesen Weg gebaut; bei einem heutigen PC
-  ist der alte VGA-Speicher bei A0000h nur noch ein Weg der Kompatibilität, auf den niemand
-  mehr achtet.
-- **Pro Takt rechnet der Haswell 1,4- bis 3,3-mal so viel.** Rechnet man die Zeiten des
-  Renderers auf gleiche Taktfrequenz um, schafft er beim Würfel 3,3-mal, beim Mandelbrot
-  2,9-mal so viel wie der Pentium: mehrere Befehle pro Takt, Ausführung außerhalb der
+  Demoszene braucht der Renderer 0,1 bis 0,6 ms pro Bild, das Kopieren in den VGA-Speicher aber
+  1,8 ms, also den größten Teil der Zeit. Auf dem Pentium 133 mit der Tseng ET6000 dauerte
+  dieselbe Kopie nur 0,9 bis 1,2 ms. Die ET6000 war für genau diesen Weg gebaut; bei einem
+  heutigen PC ist der alte VGA-Speicher bei A0000h nur noch ein Weg der Kompatibilität, auf den
+  niemand mehr achtet.
+- **Pro Takt rechnet der Haswell 3- bis 5-mal so viel.** Rechnet man die Zeiten des Renderers
+  auf gleiche Taktfrequenz um, schafft er bei Mandelbrot, Würfel und Voxel etwa das Dreifache
+  des Pentiums, beim See das Fünffache: mehrere Befehle pro Takt, Ausführung außerhalb der
   Reihenfolge, gute Sprungvorhersage, eine Ganzzahl-Multiplikation in 3 statt 9 Takten.
 
   | Renderer (ms pro Bild) | Pentium 133 | Core i7-4770 | | pro Takt |
   |---|---|---|---|---|
-  | Mandelbrot | 1034,2 | 14,0 | ×74 | ×2,9 |
-  | Würfel | 182,5 | 2,2 | ×83 | ×3,3 |
-  | Voxel | 247,6 | 6,8 | ×36 | ×1,4 |
-  | See | 282,1 | 6,9 | ×41 | ×1,6 |
+  | Mandelbrot | 1034,2 | 13,9 | ×74 | ×2,9 |
+  | Würfel | 182,5 | 2,4 | ×76 | ×3,0 |
+  | Voxel | 247,6 | 3,0 | ×83 | ×3,3 |
+  | See | 282,1 | 2,2 | ×128 | ×5,1 |
 
-- **Voxel und See gewinnen pro Takt am wenigsten.** Beide springen beim Zeichnen durch große
-  Tabellen (Höhen, Farben, das Wellenfeld). Vermutlich bremsen sie die Speicherzugriffe: Ein
-  Zugriff, der nicht im Cache liegt, dauert heute in Nanosekunden etwa so lange wie 1996, in
-  Takten gerechnet also ein Vielfaches.
-- **Der Ton kostet fast nichts mehr:** 0,1 % der Zeit im Interrupt statt 12 %.
+- **Der Ton kostet fast nichts mehr:** 0,2 % der Zeit im Interrupt statt 12 %, obwohl der
+  Haswell mit 44,1 statt 22 kHz mischt (HD-Audio-Codecs beginnen bei 44,1 kHz).
 - **Beim normalen Abspielen** (Spalte 70HZ) läuft jede Ansicht mit den vollen 70 Bildern pro
   Sekunde, außer dem Mandelbrot-Zoom mit knapp 40. Mit seinem festen Rechenanteil kostet ein
   Bild dort gut 16 ms, mehr als die 14,3 ms von einem Strahlrücklauf zum nächsten; meist wartet
   es deshalb auf den übernächsten.
 
+Ein Irrtum gehört auch hierher. Der erste Lauf auf dem Haswell, noch ohne Ton, zeigte Voxel und
+See nur bei gut 110 Bildern pro Sekunde, pro Takt kaum schneller als der Pentium. Daraus hatte
+ich auf die Speicherzugriffe als Bremse geschlossen. Die bessere Erklärung: Beide liefen in
+diesem Lauf vermutlich im feinen Modus (Taste R), der zwei- bis dreimal so viel kostet; die
+übrigen Ansichten waren in beiden Läufen gleich schnell. Seitdem misst der Benchmark unter DOS
+die Voxel immer im groben Modus, wie beim Start.
+
 Eine Kleinigkeit zur Taktfrequenz: Die Zeile `CPU 3392 MHZ` misst, wie schnell der
 Zeitstempelzähler läuft. Beim Haswell zählt er immer mit der Nennfrequenz (in `/proc/cpuinfo`
 unter Linux an den Merkmalen `constant_tsc` und `nonstop_tsc` zu erkennen), auch wenn der Kern
 im Turbo schneller läuft. Die Millisekunden stimmen trotzdem, denn sie kommen aus demselben
-Zähler, umgerechnet mit dem Timer.
+Zähler, umgerechnet mit der Abspielposition.
 
 ---
 
@@ -858,7 +862,35 @@ DEMO SCENE     1.6  12.8   7.9   0.9  12.3  33.0
 CUBE DRAW: FACES  48.1  MANDELBROT 113.7  FILL  16.1
 ```
 
-### Der Haswell: Core i7-4770 unter FreeDOS, ohne Ton (Modus 13h)
+### Der Haswell mit HD Audio: Core i7-4770 unter FreeDOS, 44,1 kHz (Modus 13h)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE 459.5 454.9     2.2      3      -
+SPECTRUM 2D  485.4 480.3     2.1      2      -
+SPECTRUM 3D  391.6 390.0     2.6      2      -
+MANDELBROT    61.7  52.0    16.2      6   23.5
+CUBE         227.1 214.5     4.4      4  119.2
+VOXEL        198.7 192.6     5.0      4   43.8
+LAKE         233.9 232.9     4.3      4      -
+DEMO SCENE   503.2 492.8     2.0      2      -
+SCORE (GEOMETRIC MEAN OF FPS) 270.4
+
+DOS DETAILS  CPU 3392 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   0.2   0.1   1.8   0.2  70.1
+SPECTRUM 2D    0.0   0.1   0.1   1.8   0.2  70.1
+SPECTRUM 3D    0.0   0.6   0.1   1.9   0.2  70.1
+MANDELBROT     0.0  13.9   0.3   1.9   0.2  39.8
+CUBE           0.0   2.4   0.1   1.8   0.2  70.1
+VOXEL          0.0   3.0   0.1   1.9   0.2  70.1
+LAKE           0.0   2.2   0.2   1.9   0.2  70.1
+DEMO SCENE     0.0   0.1   0.1   1.8   0.2  70.1
+CUBE DRAW: FACES   0.7  MANDELBROT   1.5  FILL   0.2
+```
+
+### Der Haswell, erster Lauf ohne Ton (Voxel und See vermutlich im feinen Modus)
 
 ```
 RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200

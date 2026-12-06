@@ -413,6 +413,15 @@ führt dort vom DAC 02h über den Mischer 0Ch zum grünen Line-Out hinten (14h) 
 Kopfhörer vorn (1Bh), während der HDMI-Codec keinen analogen Ausgang hat. Den Controller kann
 nur echte Hardware prüfen; DOSBox kennt kein HD Audio.
 
+Auf dem Haswell spielt es so in sauberem Stereo, und die Lautstärke lässt sich regeln. Die
+erste Fassung fand Controller, Codec und Weg, aber ihr Datenstrom lief nicht an. Die zweite
+schreibt das Steuerregister des Datenstroms mit 32 Bit statt byteweise, löscht vorher das
+Synchronisationsregister, schaltet bei Intel das Snooping ausdrücklich ein, liest die Position
+auch aus dem DMA-Positionspuffer und prüft nach dem Start, ob sie sich bewegt. Damit lief es.
+Die Position kam dabei aus `LPIB`, der Positionspuffer war nicht nötig. Am wahrscheinlichsten
+lag es also am byteweisen Schreiben des Steuerregisters, das Linux immer mit 32 Bit schreibt.
+Sicher ist das nicht, weil die zweite Fassung mehreres auf einmal geändert hat.
+
 #### Ganz ohne Ton
 
 Ohne Sound Blaster und ohne HD Audio (oder mit `/N`) wird die Musik genauso gemischt, nur in
@@ -495,7 +504,8 @@ Ansichten vor.
 (`src/vis_bench.rs`, beschrieben in der [README](../README.md#benchmark)). Er nimmt alle
 Ansichten, auch die ohne Option, startet den Song von vorn und misst jede Ansicht 15 Sekunden
 lang. Die Zeit kommt wie immer aus der Abspielposition des Sound Blasters (ohne Ton aus dem
-Timer). Während er läuft,
+Timer). Die Voxel misst er immer im groben Modus, dem Standard unter DOS, auch wenn vorher die
+Taste R den feinen eingeschaltet hat. Während er läuft,
 wartet die Hauptschleife nicht auf den Strahlrücklauf, sonst würde jede schnelle Ansicht
 70 Bilder pro Sekunde zeigen. Die Tabelle erscheint auf dem Bildschirm (jede Taste schließt sie,
 Esc beendet), beim Beenden in den Meldungen und in `BENCH.TXT`. `SET RTRACK=B3` misst 3 Sekunden
@@ -537,10 +547,10 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
     zuletzt der Würfel nach Art von Quake 1.
     Die ganze Geschichte mit allen Messungen und Erkenntnissen steht in [PENTIUM.md](PENTIUM.md).
 * **Ein heutiger PC.** Ein Core i7-4770 (Haswell, 2013) unter FreeDOS, ohne Sound Blaster.
-  Nötig waren HIMEMX ohne JEMMEX in der CONFIG.SYS und der Betrieb ohne Ton, den es dafür jetzt
-  gibt.
-  Alle Ansichten laufen mit 70 Bildern pro Sekunde, nur der Mandelbrot-Zoom mit knapp 40. Den
-  Benchmark und was er über den Unterschied zum Pentium zeigt, beschreibt
+  Nötig waren HIMEMX ohne JEMMEX in der CONFIG.SYS, dann der Betrieb ohne Ton und schließlich
+  der eigene Treiber für HD Audio, über den es jetzt mit Ton spielt (beim zweiten Versuch, siehe
+  oben). Alle Ansichten laufen mit 70 Bildern pro Sekunde, nur der Mandelbrot-Zoom mit knapp
+  40. Den Benchmark und was er über den Unterschied zum Pentium zeigt, beschreibt
   [PENTIUM.md](PENTIUM.md#7-zum-vergleich-ein-haswell-von-2013).
 * **Linux-Testrahmen** (`dos/selftest.asm`, `dos/selftest_check.py`). Derselbe Rust-Code läuft
   als 32-Bit-Linux-Programm: Der Interrupt wird simuliert, Port-Zugriffe tun nichts, die
@@ -570,8 +580,8 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
 * Der Timer-Interrupt ist während der Wiedergabe gesperrt (ohne Ton gehört er dem Programm);
   die DOS-Uhr bleibt in dieser Zeit stehen.
 * Ton mit einem Sound Blaster oder einer kompatiblen Karte, oder über Intel HD Audio, wenn die
-  Register des Controllers unter 4 GB liegen. Die Wegsuche im Codec ist gegen einen Realtek
-  ALC898 geprüft; andere Codecs können Eigenheiten haben (externe Verstärker, die über GPIO
+  Register des Controllers unter 4 GB liegen. Geprüft ist das auf einem Haswell mit Realtek
+  ALC898; andere Codecs können Eigenheiten haben (externe Verstärker, die über GPIO
   eingeschaltet werden wollen), die das Programm nicht kennt.
 * Mandelbrot, Würfel, Voxel und See sind für einen Pentium 133 zu aufwendig; sie laufen, aber
   langsam.
