@@ -710,11 +710,18 @@ Die heutige UEFI-Fassung zeichnet in 1920 × 1080 mit den Einstellungen des Brow
 Lauf auf dem Haswell kam auf einen Gesamtwert von 37,8. Gebremst hat fast nur das Kopieren in
 den Framebuffer, der noch ungepuffert war: bis zu 46 ms pro Bild, beim See 39 von 49 ms
 (Einzelheiten in [UEFI.md](UEFI.md#auf-dem-haswell)). Das Zeichnen selbst kostete bei Würfel,
-Voxel und See nur das 6- bis 8-fache von 320 × 200, obwohl es 32-mal so viele Pixel sind.
+Voxel und See nur das 6- bis 8-fache von 320 × 200, obwohl es 32-mal so viele Pixel sind. Mit
+Write-Combining über die Seitenattribute kopiert der Haswell ein volles Bild in 4,9 statt
+45,8 ms, und der Gesamtwert steigt auf 109,5; die meisten Ansichten laufen dann beim normalen
+Abspielen mit den vollen 70 Bildern pro Sekunde.
 
 Am selben Abend lief auch die DOS-Edition noch einmal, nachdem ihr gemeinsamer Teil mit der
-UEFI-Edition nach `dos/play.rs` umgezogen war: Gesamtwert 270,5 statt 270,4, jede Ansicht auf
-weniger als ein Prozent gleich. Die Aufteilung hat nichts gekostet.
+UEFI-Edition nach `dos/play.rs` umgezogen war: auf dem Haswell Gesamtwert 270,5 statt 270,4,
+jede Ansicht auf weniger als ein Prozent gleich, auf dem Pentium 133 8,91 statt 8,89. Dort
+weicht nur der Mandelbrot-Zoom ab (0,86 statt 0,94 Bilder pro Sekunde). Bei unter einem Bild
+pro Sekunde sind 15 Sekunden nur gut ein Dutzend Bilder, und die Palette brauchte diesmal
+38 statt 26 ms pro Bild; das Bild war also ein anderes, vermutlich eine andere Stelle der Fahrt.
+Die Demoszene war dafür 5 % schneller. Die Aufteilung hat nichts gekostet.
 
 ---
 
@@ -916,6 +923,62 @@ VOXEL          3.7 247.6   6.9   1.1  11.4   3.7
 LAKE           9.7 282.1   9.7   1.5  11.6   3.2
 DEMO SCENE     1.6  12.8   7.9   0.9  12.3  33.0
 CUBE DRAW: FACES  48.1  MANDELBROT 113.7  FILL  16.1
+```
+
+### Der Haswell unter UEFI in Full HD, mit Write-Combining über die Seitenattribute
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  1920 X 1080
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE 260.9 232.9     3.8      6      -
+SPECTRUM 2D  168.1 161.7     5.9      6      -
+SPECTRUM 3D  178.0 172.4     5.6      6      -
+MANDELBROT    34.3  29.9    29.2     31   7.66
+CUBE          64.7  60.1    15.5     14   17.1
+VOXEL         61.1  56.7    16.4     16   5.87
+LAKE          81.0  78.0    12.3     10      -
+DEMO SCENE   242.2 212.3     4.1      7      -
+SCORE (GEOMETRIC MEAN OF FPS) 109.5
+
+UEFI DETAILS  CPU 3392 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   1.4   2.0   0.4   0.2  70.1
+SPECTRUM 2D    0.0   3.5   2.0   0.4   0.2  70.1
+SPECTRUM 3D    0.0   2.2   1.8   1.6   0.2  70.1
+MANDELBROT     0.0  22.7   1.6   4.9   0.2  34.3
+CUBE           0.0  10.8   1.7   2.8   0.2  63.5
+VOXEL          0.0  12.0   1.7   2.6   0.2  60.8
+LAKE           0.0   7.6   1.6   3.1   0.2  70.1
+DEMO SCENE     0.0   1.1   1.8   1.2   0.2  70.1
+CUBE DRAW: FACES   1.5  MANDELBROT   6.4  FILL   2.5
+```
+
+### Der Pentium 133 nach der Aufteilung in `dos/dos.rs` und `dos/play.rs` (Modus 13h)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  23.8  22.7    42.1     61      -
+SPECTRUM 2D   26.7  26.2    37.5     27      -
+SPECTRUM 3D   24.8  24.4    40.3     49      -
+MANDELBROT    0.86  0.78  1156.2    331   0.20
+CUBE          4.91  4.20   203.7    206   3.12
+VOXEL         3.99  3.22   250.7    349   0.66
+LAKE          3.31  3.27   301.7    309      -
+DEMO SCENE    45.0  32.6    22.2     27      -
+SCORE (GEOMETRIC MEAN OF FPS) 8.91
+
+DOS DETAILS  CPU 134 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   2.7  30.2   8.1   1.0  11.8  20.4
+SPECTRUM 2D    6.9  20.8   8.5   1.2  12.2  21.9
+SPECTRUM 3D    7.6  24.6   7.1   1.0  11.7  20.2
+MANDELBROT     3.11113.6  38.3   1.1  11.2   0.9
+CUBE           9.5 183.9   9.1   1.2  11.7   4.8
+VOXEL          3.3 238.7   7.6   1.0  11.5   3.9
+LAKE          10.4 280.8   9.4   1.2  11.6   3.2
+DEMO SCENE     1.4  12.3   7.5   1.0  12.1  33.6
+CUBE DRAW: FACES  47.8  MANDELBROT 114.4  FILL  17.0
 ```
 
 ### Der Haswell mit HD Audio: Core i7-4770 unter FreeDOS, 44,1 kHz (Modus 13h)

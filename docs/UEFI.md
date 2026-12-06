@@ -198,7 +198,8 @@ Betriebssysteme. Die UEFI-Schicht versucht es auf beiden Wegen, in dieser Reihen
    den Bereich auf Write-Combining, bei 1920 × 1080 die 8 MB ab dem Anfang des Framebuffers.
 
 Der erste Full-HD-Lauf auf dem Haswell hatte nur den zweiten Weg, und der scheiterte: MTRR 0
-der Firmware deckt den Framebuffer schon ab. Deshalb kam der erste Weg dazu.
+der Firmware deckt den Framebuffer schon ab. Deshalb kam der erste Weg dazu; mit ihm kopiert der
+Haswell ein Full-HD-Bild in 4,9 statt 45,8 ms.
 
 Am Ende gibt `screen_done` alles zurück: Seitentabellen, PAT und MTRR, jeweils mit den alten
 Werten. Mit `/U` lässt das Programm den Framebuffer ungepuffert, falls ein PC mit den
@@ -311,10 +312,29 @@ Gesamtwert 37,8. Ein vollständig geändertes Bild (8 MB) brauchte 45,8 ms, rund
 4-Byte-Zugriffe der ersten Fassung (125 MB/s), aber ungepuffert bleibt es langsam. Das Zeichnen
 selbst wächst bei Würfel, Voxel und See mit dem 32-fachen an Pixeln nur auf das 6- bis 8-fache
 (Würfel 10,7 statt 1,6 ms, See 8,4 statt 1,1 ms): Vieles im Renderer hängt an Spalten, Linien und Flächen, nicht an
-jedem Pixel, und der Mandelbrot-Zoom hat ein festes Rechenbudget pro Bild. Wenn das
-Write-Combining über die Seitenattribute greift, sollte das Kopieren auf wenige Millisekunden
-schrumpfen; dann blieben Zeichnen und Vergleich, und die meisten Ansichten kämen auf die vollen
-70 Bilder pro Sekunde. Gemessen ist das noch nicht.
+jedem Pixel, und der Mandelbrot-Zoom hat ein festes Rechenbudget pro Bild.
+
+Mit der dritten Fassung, Write-Combining über die Seitenattribute, meldete das Programm
+`Framebuffer write-combining (page attributes, 8 MB)`, und das Kopieren schrumpfte auf ein
+Zehntel:
+
+| Ansicht | Bilder/s vorher | Bilder/s nachher | Kopieren vorher | Kopieren nachher |
+|---|---|---|---|---|
+| Oszilloskop | 73,7 | 260,9 | 10,3 ms | 0,4 ms |
+| Spektrum 2D | 84,5 | 168,1 | 6,7 ms | 0,4 ms |
+| Spektrum 3D | 43,0 | 178,0 | 19,3 ms | 1,6 ms |
+| Mandelbrot | 14,4 | 34,3 | 45,8 ms | 4,9 ms |
+| Würfel | 26,3 | 64,7 | 25,5 ms | 2,8 ms |
+| Voxel | 28,6 | 61,1 | 21,5 ms | 2,6 ms |
+| See | 20,6 | 81,0 | 38,6 ms | 3,1 ms |
+| Demoszene | 69,8 | 242,2 | 11,5 ms | 1,2 ms |
+
+Der Gesamtwert stieg von 37,8 auf 109,5. Ein vollständig geändertes Bild (8 MB) braucht jetzt
+4,9 ms statt 45,8 ms, rund 1,7 GB/s. Beim normalen Abspielen laufen Oszilloskop, beide
+Spektren, See und Demoszene mit den vollen 70 Bildern pro Sekunde, Würfel und Voxel mit gut
+60, der Mandelbrot-Zoom mit 34. Was jetzt bremst, ist der Renderer selbst: 22,7 ms für den
+Mandelbrot-Zoom, 12,0 ms für die Voxel, 10,8 ms für den Würfel; Vergleich und Kopie zusammen
+kosten höchstens 6,5 ms.
 
 ## Grenzen
 

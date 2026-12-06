@@ -464,7 +464,8 @@ See bremste der ungepufferte Framebuffer ([Vergleich](docs/PENTIUM.md#derselbe-h
 Full-HD-Fassung lief dort auf Anhieb mit Ton (Gesamtwert 37,8); ihr Write-Combining über ein MTRR scheiterte aber,
 weil die Firmware den Framebuffer schon mit einem eigenen MTRR abdeckt, und so kostete das Kopieren bis zu 46 ms pro
 Bild ([Einzelheiten](docs/UEFI.md#auf-dem-haswell)). Seitdem stellt das Programm Write-Combining zuerst über die
-Seitenattribute ein; auf echter Hardware gemessen ist das noch nicht.
+Seitenattribute ein: Dann kopiert der Haswell ein Full-HD-Bild in 4,9 statt 45,8 ms, der Gesamtwert steigt auf 109,5,
+und die meisten Ansichten laufen mit den vollen 70 Bildern pro Sekunde.
 
 ## Promo-Video
 

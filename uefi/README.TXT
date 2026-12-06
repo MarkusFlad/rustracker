@@ -67,8 +67,9 @@ Requirements
 Tested on a Core i7-4770 (Haswell, 2013) with a Gigabyte board, started from
 the "UEFI:" entry of its boot menu: it plays over HD Audio (Realtek ALC898),
 in 1920 x 1080. There the firmware covers the framebuffer with an MTRR of its
-own, which kept it uncached in the first Full HD run; write-combining through
-the page tables came after that and has not been measured there yet. The project's CI runs it in QEMU with the OVMF
+own, which kept it uncached in the first Full HD run; with write-combining
+through the page tables a full frame takes 4.9 instead of 45.8 ms, and most
+views reach the full 70 frames per second. The project's CI runs it in QEMU with the OVMF
 firmware and an emulated HD Audio controller, and with a test program on Linux
 that plays the firmware.
 
