@@ -488,7 +488,7 @@ fn fill_span(
 fn stamp() -> f64 {
     #[cfg(dos)]
     unsafe {
-        crate::dos::tsc()
+        crate::tsc()
     }
     #[cfg(not(dos))]
     0.0
@@ -502,7 +502,7 @@ fn lap(i: usize, t: f64) -> f64 {
     {
         let n = stamp();
         unsafe {
-            crate::dos::CUBE_T[i] += n - t;
+            crate::CUBE_T[i] += n - t;
         }
         n
     }

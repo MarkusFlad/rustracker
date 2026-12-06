@@ -1,0 +1,1281 @@
+//! UEFI layer: runs the Rustracker as a UEFI application (BOOTX64.EFI) on today's PCs, in
+//! 64-bit long mode under the firmware's boot services, which stay in charge of interrupts,
+//! keyboard and files. Everything else is the DOS program (dos/play.rs, dos/hda.rs and the
+//! renderer with `cfg(dos)`).
+//!
+//! * Sound: Intel HD Audio (dos/hda.rs) with a buffer of [`HDA_BLOCKS`] blocks. A periodic
+//!   timer event of the firmware looks at the stream position and mixes the next block when
+//!   the stream has left one, like timer 0 in DOS. Without HD Audio (or with /N) the time
+//!   stamp counter runs the clock and the timer event mixes into a buffer nobody plays.
+//! * Picture: the linear framebuffer of the Graphics Output Protocol (GOP). The smallest
+//!   mode of at least 640 x 400 is chosen (/G keeps the firmware's mode), the 320 x 200
+//!   frame is enlarged by a whole factor and centred; only the pixels that changed since the
+//!   last frame are written. Without a usable framebuffer the GOP's Blt function copies.
+//! * Keyboard: the firmware's text input; the keys are translated to the set-1 codes of the
+//!   DOS edition (for the + and - keys on US and German layouts alike).
+//! * Files: the song, RTRACK.CFG (options) next to the program; RTRACK.LOG (the messages)
+//!   and BENCH.TXT (after a benchmark) are written there.
+//!
+//! The firmware maps memory one to one, so a physical address is a pointer; device
+//! registers and DMA buffers stay below 4 GB ([`alloc_low`]).
+
+use crate::api::*;
+use crate::gfx::TextBuf;
+
+extern "C" {
+    fn inb(port: u32) -> u32;
+    fn outb(port: u32, value: u32);
+    fn inl(port: u32) -> u32;
+    fn outl(port: u32, value: u32);
+    fn peek8(addr: *const u8) -> u32;
+    fn poke8(addr: *mut u8, value: u32);
+    fn peek16(addr: *const u16) -> u32;
+    fn poke16(addr: *mut u16, value: u32);
+    fn peek32(addr: *const u32) -> u32;
+    fn poke32(addr: *mut u32, value: u32);
+    fn rt_tsc() -> f64;
+}
+
+#[path = "../dos/hda.rs"]
+mod hda;
+use hda::*;
+#[path = "../dos/play.rs"]
+pub(crate) mod play;
+use play::*;
+
+/// Blocks in the HD Audio stream's buffer (93 ms at 44.1 kHz): the firmware's timer event
+/// may come only every 10 ms, and a frame may hold it up while the firmware works.
+const HDA_BLOCKS: u32 = 4;
+
+// ------------------------------------------------------------------ firmware tables
+
+/// A UEFI status code (0 = success, high bit = error).
+type Status = usize;
+const EFI_NOT_READY: Status = 0x8000_0000_0000_0006;
+const TPL_CALLBACK: usize = 8;
+const EVT_TIMER_NOTIFY: u32 = 0x8000_0200; // EVT_TIMER | EVT_NOTIFY_SIGNAL
+const TIMER_CANCEL: u32 = 0;
+const TIMER_PERIODIC: u32 = 1;
+const ALLOCATE_MAX_ADDRESS: u32 = 1;
+const LOADER_DATA: u32 = 2;
+const FILE_READ: u64 = 1;
+const FILE_RW_CREATE: u64 = 0x8000_0000_0000_0003;
+const BLT_VIDEO_FILL: u32 = 0;
+const BLT_BUFFER_TO_VIDEO: u32 = 2;
+const RESET_SHUTDOWN: u32 = 2;
+
+#[repr(C)]
+struct Guid {
+    a: u32,
+    b: u16,
+    c: u16,
+    d: [u8; 8],
+}
+
+static LOADED_IMAGE_GUID: Guid = Guid {
+    a: 0x5B1B_31A1,
+    b: 0x9562,
+    c: 0x11D2,
+    d: [0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+static FILE_SYSTEM_GUID: Guid = Guid {
+    a: 0x964E_5B22,
+    b: 0x6459,
+    c: 0x11D2,
+    d: [0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B],
+};
+static GOP_GUID: Guid = Guid {
+    a: 0x9042_A9DE,
+    b: 0x23DC,
+    c: 0x4A38,
+    d: [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
+};
+
+#[repr(C)]
+struct SystemTable {
+    hdr: [u64; 3],
+    vendor: usize,
+    revision: u32,
+    con_in_handle: usize,
+    con_in: *mut TextIn,
+    con_out_handle: usize,
+    con_out: *mut TextOut,
+    std_err_handle: usize,
+    std_err: usize,
+    runtime: *mut RuntimeServices,
+    boot: *mut BootServices,
+    n_tables: usize,
+    tables: usize,
+}
+
+#[repr(C)]
+struct BootServices {
+    hdr: [u64; 3],
+    raise_tpl: extern "efiapi" fn(usize) -> usize,
+    restore_tpl: extern "efiapi" fn(usize),
+    allocate_pages: extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status,
+    free_pages: usize,
+    get_memory_map: usize,
+    allocate_pool: usize,
+    free_pool: extern "efiapi" fn(usize) -> Status,
+    create_event: extern "efiapi" fn(
+        u32,
+        usize,
+        extern "efiapi" fn(usize, usize),
+        usize,
+        *mut usize,
+    ) -> Status,
+    set_timer: extern "efiapi" fn(usize, u32, u64) -> Status,
+    wait_for_event: usize,
+    signal_event: usize,
+    close_event: extern "efiapi" fn(usize) -> Status,
+    check_event: usize,
+    install_protocol_interface: usize,
+    reinstall_protocol_interface: usize,
+    uninstall_protocol_interface: usize,
+    handle_protocol: extern "efiapi" fn(usize, *const Guid, *mut usize) -> Status,
+    reserved: usize,
+    register_protocol_notify: usize,
+    locate_handle: usize,
+    locate_device_path: usize,
+    install_configuration_table: usize,
+    load_image: usize,
+    start_image: usize,
+    exit: usize,
+    unload_image: usize,
+    exit_boot_services: usize,
+    get_next_monotonic_count: usize,
+    stall: extern "efiapi" fn(usize) -> Status,
+    set_watchdog_timer: extern "efiapi" fn(usize, u64, usize, usize) -> Status,
+    connect_controller: usize,
+    disconnect_controller: usize,
+    open_protocol: usize,
+    close_protocol: usize,
+    open_protocol_information: usize,
+    protocols_per_handle: usize,
+    locate_handle_buffer: usize,
+    locate_protocol: extern "efiapi" fn(*const Guid, usize, *mut usize) -> Status,
+}
+
+#[repr(C)]
+struct RuntimeServices {
+    hdr: [u64; 3],
+    get_time: usize,
+    set_time: usize,
+    get_wakeup_time: usize,
+    set_wakeup_time: usize,
+    set_virtual_address_map: usize,
+    convert_pointer: usize,
+    get_variable: usize,
+    get_next_variable_name: usize,
+    set_variable: usize,
+    get_next_high_monotonic_count: usize,
+    reset_system: extern "efiapi" fn(u32, Status, usize, usize),
+}
+
+#[repr(C)]
+struct InputKey {
+    scan: u16,
+    ch: u16,
+}
+
+#[repr(C)]
+struct TextIn {
+    reset: extern "efiapi" fn(*mut TextIn, bool) -> Status,
+    read_key: extern "efiapi" fn(*mut TextIn, *mut InputKey) -> Status,
+    wait_for_key: usize,
+}
+
+#[repr(C)]
+struct TextOut {
+    reset: extern "efiapi" fn(*mut TextOut, bool) -> Status,
+    output_string: extern "efiapi" fn(*mut TextOut, *const u16) -> Status,
+    test_string: usize,
+    query_mode: usize,
+    set_mode: usize,
+    set_attribute: usize,
+    clear_screen: extern "efiapi" fn(*mut TextOut) -> Status,
+    set_cursor_position: usize,
+    enable_cursor: extern "efiapi" fn(*mut TextOut, bool) -> Status,
+    mode: usize,
+}
+
+#[repr(C)]
+struct ModeInfo {
+    version: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    masks: [u32; 4],
+    stride: u32,
+}
+
+#[repr(C)]
+struct GopMode {
+    max_mode: u32,
+    mode: u32,
+    info: *const ModeInfo,
+    info_size: usize,
+    fb_base: u64,
+    fb_size: usize,
+}
+
+#[repr(C)]
+struct Gop {
+    query_mode: extern "efiapi" fn(*mut Gop, u32, *mut usize, *mut *const ModeInfo) -> Status,
+    set_mode: extern "efiapi" fn(*mut Gop, u32) -> Status,
+    blt: extern "efiapi" fn(
+        *mut Gop,
+        *mut u32,
+        u32,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+        usize,
+    ) -> Status,
+    mode: *mut GopMode,
+}
+
+#[repr(C)]
+struct LoadedImage {
+    revision: u32,
+    parent: usize,
+    system_table: usize,
+    device: usize,
+    file_path: *const u8,
+    reserved: usize,
+    options_size: u32,
+    options: *const u16,
+    image_base: usize,
+    image_size: u64,
+    code_type: u32,
+    data_type: u32,
+    unload: usize,
+}
+
+#[repr(C)]
+struct FileSystem {
+    revision: u64,
+    open_volume: extern "efiapi" fn(*mut FileSystem, *mut *mut File) -> Status,
+}
+
+#[repr(C)]
+struct File {
+    revision: u64,
+    open: extern "efiapi" fn(*mut File, *mut *mut File, *const u16, u64, u64) -> Status,
+    close: extern "efiapi" fn(*mut File) -> Status,
+    delete: extern "efiapi" fn(*mut File) -> Status,
+    read: extern "efiapi" fn(*mut File, *mut usize, *mut u8) -> Status,
+    write: extern "efiapi" fn(*mut File, *mut usize, *const u8) -> Status,
+    get_position: extern "efiapi" fn(*mut File, *mut u64) -> Status,
+    set_position: extern "efiapi" fn(*mut File, u64) -> Status,
+}
+
+// ------------------------------------------------------------------ state
+
+static mut ST: *mut SystemTable = 0 as *mut SystemTable;
+static mut BS: *mut BootServices = 0 as *mut BootServices;
+static mut ROOT: *mut File = 0 as *mut File;
+/// Directory of the program on its volume, with a backslash at the end (UCS-2).
+static mut DIR: [u16; 256] = [0; 256];
+static mut DIR_N: usize = 0;
+static mut LOG: [u8; 32768] = [0; 32768];
+static mut LOG_N: usize = 0;
+/// Start of the benchmark table in `LOG`, for BENCH.TXT.
+static mut BENCH_AT: usize = 0;
+/// Time stamp counter ticks per millisecond, and per block of audio.
+static mut TSC_MS: f64 = 0.0;
+static mut TSC_BLOCK: f64 = 0.0;
+/// Time stamp at the start of playback: the clock without sound.
+static mut T0: f64 = 0.0;
+static mut OLD_TPL: usize = 0;
+static mut EVENT: usize = 0;
+static mut TICKS: u32 = 0;
+static mut T_TICKS: f64 = 0.0;
+static mut RUNNING: bool = false;
+static mut HUNG: bool = false;
+// options
+static mut KEEP_MODE: bool = false; // /G
+static mut POWER_OFF: bool = false; // /O: switch the PC off at the end (automatic tests)
+static mut SHELL: bool = false; // started from the UEFI shell (with a command line)
+static mut HELP: bool = false;
+static mut SONG: [u8; 128] = [0; 128];
+/// The shell's command line (UCS-2) and its length in characters.
+static mut CMD: usize = 0;
+static mut CMD_N: usize = 0;
+static mut SONG_N: usize = 0;
+// screen
+static mut GOP: *mut Gop = 0 as *mut Gop;
+static mut MODE0: u32 = 0; // the firmware's mode, restored at the end
+static mut MODE_SET: bool = false;
+static mut FB: usize = 0; // framebuffer, 0 = copy with Blt
+static mut FMT: u32 = 0; // 0 = bytes R, G, B; else B, G, R
+static mut STRIDE: usize = 0; // pixels per line of the framebuffer
+static mut SCR_W: u32 = 0;
+static mut SCR_H: u32 = 0;
+static mut SCALE: usize = 1;
+static mut OX: usize = 0;
+static mut OY: usize = 0;
+/// What is on the screen (in the screen's pixel format), per pixel of the 320 x 200 frame.
+static mut SHOWN: [u32; 64000] = [0; 64000];
+/// First and last changed column of each line in the current frame (none: first > last).
+static mut ROW_X0: [u32; 200] = [0; 200];
+static mut ROW_X1: [u32; 200] = [0; 200];
+/// One line of the frame enlarged, for Blt (up to 8 times).
+static mut ROWBUF: [u32; 320 * 8 * 8] = [0; 320 * 8 * 8];
+static mut NEXT_FRAME: f64 = 0.0;
+
+/// Largest enlargement of the picture.
+const MAX_SCALE: usize = 8;
+
+// ------------------------------------------------------------------ for dos/play.rs, dos/hda.rs
+
+fn log_byte(b: u32) {
+    unsafe {
+        if LOG_N + 1 < 32768 {
+            LOG[LOG_N] = b as u8;
+            LOG_N += 1;
+        }
+    }
+}
+
+/// Pointer for a physical address (the firmware maps memory one to one).
+fn phys(p: u32) -> usize {
+    p as usize
+}
+
+/// Waits `us` microseconds for dos/hda.rs, by the time stamp counter (port 80h, which DOS
+/// uses, can be much faster in virtual machines).
+unsafe fn udelay(us: u32) {
+    let end = rt_tsc() + us as f64 * TSC_MS / 1000.0;
+    while rt_tsc() < end {}
+}
+
+/// Memory for dos/hda.rs.
+unsafe fn hda_memory(bytes: u32) -> u32 {
+    alloc_low(bytes as usize)
+}
+
+/// Keeps the timer event out while the main loop changes what it uses.
+unsafe fn irq_disable() {
+    OLD_TPL = ((*BS).raise_tpl)(TPL_CALLBACK);
+}
+
+unsafe fn irq_enable() {
+    ((*BS).restore_tpl)(OLD_TPL);
+}
+
+/// The next key from the firmware as a set-1 make code (plus [`KEY_EXT`] for the arrows),
+/// or -1.
+unsafe fn next_key() -> i32 {
+    let ci = (*ST).con_in;
+    let mut k = InputKey { scan: 0, ch: 0 };
+    if ((*ci).read_key)(ci, &mut k) != 0 {
+        return -1;
+    }
+    key_code(k.scan as u32, k.ch as u32)
+}
+
+/// Set-1 code of a key the firmware reports as scan code `scan` (arrows, Escape) or
+/// character `ch`. The + and - keys of a German keyboard arrive as ] and / when the firmware
+/// assumes a US layout, which is where they sit there.
+fn key_code(scan: u32, ch: u32) -> i32 {
+    if scan == 0x17 || ch == 27 {
+        return 0x01; // Escape
+    }
+    if scan >= 1 && scan <= 4 {
+        let codes: [i32; 4] = [0x48, 0x50, 0x4D, 0x4B]; // up, down, right, left
+        return codes[(scan - 1) as usize] + KEY_EXT;
+    }
+    let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch };
+    let map: [u32; 30] = [
+        32, 0x39, // space: pause
+        98, 0x30, // b: benchmark
+        115, 0x1F, // s: stop
+        118, 0x2F, // v: next view
+        51, 0x04, // 3: spectrum 2D/3D
+        112, 0x19, // p: palette
+        114, 0x13, // r: voxels coarse/fine
+        102, 0x21, // f: view only
+        43, 0x4E, // +: louder
+        61, 0x0D, // =: louder (US layout)
+        93, 0x1B, // ]: louder (German + on a US layout)
+        45, 0x0C, // -: quieter
+        47, 0x35, // /: quieter (German - on a US layout)
+        42, 0x37, // * (not used)
+        48, 0x0B, // 0 (not used)
+    ];
+    let mut i = 0;
+    while i < 30 {
+        if map[i] == c {
+            return map[i + 1] as i32;
+        }
+        i += 2;
+    }
+    -1
+}
+
+/// Puts frame `fb` on the screen: converts the pixels that changed into the screen's format
+/// (the time stamp after that is the first result), waits for the next 1/70 s in normal play
+/// (second result: the time stamp after waiting) and writes the changed lines, enlarged.
+unsafe fn present(fb: usize, frame: u32, bench: u32) -> (f64, f64, bool) {
+    let _ = frame;
+    let mut y = 0;
+    while y < 200 {
+        let mut x0 = 320u32;
+        let mut x1 = 0u32;
+        let mut x = 0;
+        while x < 320 {
+            let i = y * 320 + x;
+            let c = *((fb + i * 4) as *const u32);
+            let s = if FMT == 0 {
+                c & 0x00FF_FFFF
+            } else {
+                ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
+            };
+            if s != SHOWN[i] {
+                SHOWN[i] = s;
+                if x0 == 320 {
+                    x0 = x as u32;
+                }
+                x1 = x as u32;
+            }
+            x += 1;
+        }
+        ROW_X0[y] = x0;
+        ROW_X1[y] = x1;
+        y += 1;
+    }
+    let c4 = tsc();
+    let mut waited = false;
+    if bench != 1 {
+        // as DOS waits for the retrace: at most 70 frames per second
+        let period = TSC_MS * (1000.0 / 70.0);
+        while rt_tsc() < NEXT_FRAME {}
+        let now = rt_tsc();
+        NEXT_FRAME = if now - NEXT_FRAME > period {
+            now + period
+        } else {
+            NEXT_FRAME + period
+        };
+        waited = true;
+    }
+    let c5 = tsc();
+    y = 0;
+    while y < 200 {
+        if ROW_X0[y] <= ROW_X1[y] {
+            show_row(y, ROW_X0[y] as usize, ROW_X1[y] as usize);
+        }
+        y += 1;
+    }
+    (c4, c5, waited)
+}
+
+/// Writes columns `x0..=x1` of line `y` of the frame, enlarged, to the screen.
+unsafe fn show_row(y: usize, x0: usize, x1: usize) {
+    let s = SCALE;
+    if FB != 0 {
+        let mut dy = 0;
+        while dy < s {
+            let mut p = FB + ((OY + y * s + dy) * STRIDE + OX + x0 * s) * 4;
+            let mut x = x0;
+            while x <= x1 {
+                let c = SHOWN[y * 320 + x];
+                let mut k = 0;
+                while k < s {
+                    *(p as *mut u32) = c;
+                    p += 4;
+                    k += 1;
+                }
+                x += 1;
+            }
+            dy += 1;
+        }
+    } else {
+        let w = (x1 - x0 + 1) * s;
+        let mut dy = 0;
+        while dy < s {
+            let mut x = x0;
+            let mut o = dy * w;
+            while x <= x1 {
+                let c = SHOWN[y * 320 + x];
+                let mut k = 0;
+                while k < s {
+                    ROWBUF[o] = c;
+                    o += 1;
+                    k += 1;
+                }
+                x += 1;
+            }
+            dy += 1;
+        }
+        ((*GOP).blt)(
+            GOP,
+            (&raw mut ROWBUF) as *mut u32,
+            BLT_BUFFER_TO_VIDEO,
+            0,
+            0,
+            OX + x0 * s,
+            OY + y * s,
+            w,
+            s,
+            w * 4,
+        );
+    }
+}
+
+/// Frames of the current block that have passed without sound, from the time stamp
+/// counter (with HD Audio the stream position counts, see `audio_ms`).
+unsafe fn block_position() -> u32 {
+    let b = (rt_tsc() - T0) / TSC_BLOCK - peek32(&raw const N_IRQ) as f64;
+    if b <= 0.0 {
+        0
+    } else if b >= 1.0 {
+        BLOCK - 1
+    } else {
+        (b * BLOCK as f64) as u32
+    }
+}
+
+/// One volume key is one step.
+unsafe fn volume_stride() -> u32 {
+    1
+}
+
+/// Sets volume step `v` on the codec's amplifier; false if there is none.
+unsafe fn volume_hw(v: u32) -> bool {
+    HDA && hda_volume(v, VOL_MAX)
+}
+
+/// Start of the title line of the benchmark details.
+fn details_title(t: &mut TextBuf) {
+    t.s(b"UEFI DETAILS");
+}
+
+/// What the columns of the benchmark details mean.
+fn details_legend() {
+    log(b"IN: audio data and FFT, DRAW: Rust renderer, PAL: conversion into the\r\n");
+    log(b"screen's pixel format, VGA: copy into the framebuffer, enlarged (timer\r\n");
+    log(b"events included in all four), SND%: time in the timer event that mixes,\r\n");
+    log(b"70HZ: frames per second as in normal play (at most 70 per second).\r\n");
+    log(b"CUBE DRAW: the cube's DRAW split into the face textures, the Mandelbrot\r\n");
+    log(b"face (computing and copying) and filling the cube on the screen.\r\n");
+}
+
+// ------------------------------------------------------------------ memory, console, files
+
+/// `bytes` of zeroed memory below 4 GB (DMA buffers, the song); 0 if there is none.
+unsafe fn alloc_low(bytes: usize) -> u32 {
+    let mut a: u64 = 0xFFFF_FFFF;
+    let pages = (bytes + 4095) / 4096;
+    if ((*BS).allocate_pages)(ALLOCATE_MAX_ADDRESS, LOADER_DATA, pages, &mut a) != 0 {
+        return 0;
+    }
+    let mut i = 0;
+    while i < pages * 4096 {
+        *((a as usize + i) as *mut u8) = 0;
+        i += 1;
+    }
+    a as u32
+}
+
+/// Writes the messages to the firmware's text console.
+unsafe fn print_log() {
+    let co = (*ST).con_out;
+    let mut buf = [0u16; 129];
+    let mut i = 0;
+    while i < LOG_N {
+        let mut n = 0;
+        while n < 128 && i < LOG_N {
+            buf[n] = LOG[i] as u16;
+            n += 1;
+            i += 1;
+        }
+        buf[n] = 0;
+        ((*co).output_string)(co, &raw const buf[0]);
+    }
+}
+
+/// Opens the volume the program was loaded from and works out its directory there.
+unsafe fn open_volume(image: usize) -> bool {
+    let mut li: usize = 0;
+    if ((*BS).handle_protocol)(image, &LOADED_IMAGE_GUID, &mut li) != 0 || li == 0 {
+        return false;
+    }
+    let li = &*(li as *const LoadedImage);
+    CMD = li.options as usize;
+    CMD_N = li.options_size as usize / 2;
+    image_dir(li.file_path);
+    let mut fs: usize = 0;
+    if ((*BS).handle_protocol)(li.device, &FILE_SYSTEM_GUID, &mut fs) != 0 || fs == 0 {
+        return false;
+    }
+    let fs = fs as *mut FileSystem;
+    ((*fs).open_volume)(fs, &raw mut ROOT) == 0
+}
+
+/// The directory of the program from its device path (file path nodes, type 4 subtype 4,
+/// e.g. \EFI\BOOT\BOOTX64.EFI), into `DIR`.
+unsafe fn image_dir(dp: *const u8) {
+    DIR_N = 0;
+    let mut p = dp as usize;
+    let mut nodes = 0;
+    while p != 0 && nodes < 64 {
+        let t = *(p as *const u8) as u32;
+        let sub = *((p + 1) as *const u8) as u32;
+        let len = *((p + 2) as *const u8) as usize | ((*((p + 3) as *const u8) as usize) << 8);
+        if t == 0x7F || len < 4 {
+            break;
+        }
+        if t == 4 && sub == 4 {
+            let mut i = 0;
+            while i < (len - 4) / 2 && DIR_N < 255 {
+                let c = *((p + 4 + i * 2) as *const u8) as u32
+                    | ((*((p + 5 + i * 2) as *const u8) as u32) << 8);
+                if c == 0 {
+                    break;
+                }
+                if i == 0 && c != 92 && DIR_N > 0 && DIR[DIR_N - 1] as u32 != 92 {
+                    DIR[DIR_N] = 92;
+                    DIR_N += 1;
+                }
+                DIR[DIR_N] = if c == 47 { 92 } else { c as u16 };
+                DIR_N += 1;
+                i += 1;
+            }
+        }
+        p += len;
+        nodes += 1;
+    }
+    // drop the file name
+    while DIR_N > 0 && DIR[DIR_N - 1] as u32 != 92 {
+        DIR_N -= 1;
+    }
+    if DIR_N == 0 {
+        DIR[0] = 92;
+        DIR_N = 1;
+    }
+}
+
+/// `name` (ASCII, `n` bytes) as a path on the volume (UCS-2, ending in 0): as it is when
+/// it starts with a backslash, else in the program's directory (`in_dir`) or the root.
+unsafe fn make_path(out: &mut [u16; 512], name: usize, n: usize, in_dir: bool) {
+    let mut k = 0;
+    let first = if n > 0 {
+        *(name as *const u8) as u32
+    } else {
+        0
+    };
+    if first != 92 && first != 47 {
+        if in_dir {
+            while k < DIR_N {
+                out[k] = DIR[k];
+                k += 1;
+            }
+        } else {
+            out[0] = 92;
+            k = 1;
+        }
+    }
+    let mut i = 0;
+    while i < n && k < 511 {
+        let c = *((name + i) as *const u8) as u32;
+        out[k] = if c == 47 { 92 } else { c as u16 };
+        k += 1;
+        i += 1;
+    }
+    out[k] = 0;
+}
+
+/// Reads file `name` (see [`make_path`]) into memory below 4 GB with a zero byte after it.
+///
+/// # Returns
+/// Address and length, address 0 if it cannot be read.
+unsafe fn read_file(name: usize, n: usize, in_dir: bool) -> (u32, usize) {
+    if ROOT as usize == 0 {
+        return (0, 0);
+    }
+    let mut path = [0u16; 512];
+    make_path(&mut path, name, n, in_dir);
+    let mut f: *mut File = 0 as *mut File;
+    if ((*ROOT).open)(ROOT, &mut f, &raw const path[0], FILE_READ, 0) != 0 {
+        return (0, 0);
+    }
+    let mut size: u64 = 0;
+    ((*f).set_position)(f, 0xFFFF_FFFF_FFFF_FFFF);
+    ((*f).get_position)(f, &mut size);
+    ((*f).set_position)(f, 0);
+    let len = size as usize;
+    let a = if len < 0x1000_0000 {
+        alloc_low(len + 1)
+    } else {
+        0
+    };
+    if a == 0 {
+        ((*f).close)(f);
+        return (0, 0);
+    }
+    let mut got = len;
+    let ok = ((*f).read)(f, &mut got, a as usize as *mut u8) == 0 && got == len;
+    ((*f).close)(f);
+    if ok {
+        (a, len)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Writes `len` bytes from `p` into file `name` in the program's directory (replacing it).
+unsafe fn write_file<const N: usize>(name: &[u8; N], p: usize, len: usize) -> bool {
+    if ROOT as usize == 0 {
+        return false;
+    }
+    let mut path = [0u16; 512];
+    make_path(&mut path, (&raw const name[0]) as usize, N, true);
+    let mut f: *mut File = 0 as *mut File;
+    if ((*ROOT).open)(ROOT, &mut f, &raw const path[0], FILE_RW_CREATE, 0) == 0 {
+        ((*f).delete)(f); // the old one may be longer: write a new file
+    }
+    if ((*ROOT).open)(ROOT, &mut f, &raw const path[0], FILE_RW_CREATE, 0) != 0 {
+        return false;
+    }
+    let mut n = len;
+    let ok = ((*f).write)(f, &mut n, p as *const u8) == 0;
+    ((*f).close)(f);
+    ok
+}
+
+// ------------------------------------------------------------------ options
+
+/// Takes options from the command line of the UEFI shell (UCS-2, `n` characters); ignored
+/// if they are not text (a boot entry may carry binary data there).
+unsafe fn options_from_ucs2(p: usize, n: usize) {
+    if p == 0 {
+        return;
+    }
+    let mut buf = [0u8; 512];
+    let mut k = 0;
+    let mut i = 0;
+    while i < n && k < 511 {
+        let c = *((p + i * 2) as *const u16) as u32;
+        if c == 0 {
+            break;
+        }
+        if c != 9 && (c < 32 || c > 126) {
+            return;
+        }
+        buf[k] = c as u8;
+        k += 1;
+        i += 1;
+    }
+    parse_options((&raw const buf[0]) as usize, k, true);
+}
+
+/// Reads the options of `n` bytes from `p`: /B benchmark, /G keep the screen mode, /N no
+/// sound, /? help; for automatic tests /T<n> (quit after n s), /B<n> (benchmark with n s
+/// per scene, then quit) and /O (switch off at the end). Another word is the song; on the
+/// shell's command line (`cmd`) the first word is the program itself.
+unsafe fn parse_options(p: usize, n: usize, cmd: bool) {
+    let mut i = 0;
+    let mut word = 0;
+    while i < n {
+        while i < n && separator(*((p + i) as *const u8) as u32) {
+            i += 1;
+        }
+        let s = i;
+        while i < n && !separator(*((p + i) as *const u8) as u32) {
+            i += 1;
+        }
+        if s == i {
+            break;
+        }
+        let c = *((p + s) as *const u8) as u32;
+        if cmd && word == 0 && ends_with_efi(p + s, i - s) {
+            SHELL = true;
+        } else if (c == 47 || c == 45) && i - s >= 2 {
+            let o = *((p + s + 1) as *const u8) as u32 & 0xDF;
+            let num = number(p + s + 2, i - s - 2);
+            if o == 66 {
+                // B
+                if num > 0 {
+                    BENCH_SECS = num as f64;
+                    BENCH_QUIT = true;
+                } else {
+                    BENCH_SECS = 15.0;
+                }
+            } else if o == 84 && num > 0 {
+                QUIT_MS = num as f64 * 1000.0; // T
+            } else if o == 78 {
+                SILENT = true; // N
+            } else if o == 71 {
+                KEEP_MODE = true; // G
+            } else if o == 79 {
+                POWER_OFF = true; // O
+            } else {
+                HELP = true;
+            }
+        } else {
+            SONG_N = 0;
+            while SONG_N < 127 && s + SONG_N < i {
+                SONG[SONG_N] = *((p + s + SONG_N) as *const u8);
+                SONG_N += 1;
+            }
+        }
+        word += 1;
+    }
+}
+
+/// Spaces, line ends and bytes beyond ASCII (such as the mark some editors put at the start
+/// of a UTF-8 file) separate the words of the options.
+fn separator(c: u32) -> bool {
+    c <= 32 || c > 126
+}
+
+/// True if the word of `n` bytes at `p` ends with .EFI (any case).
+unsafe fn ends_with_efi(p: usize, n: usize) -> bool {
+    if n < 4 {
+        return false;
+    }
+    let e = [46u32, 69, 70, 73];
+    let mut i = 0;
+    while i < 4 {
+        let c = *((p + n - 4 + i) as *const u8) as u32;
+        let up = if c >= 97 && c <= 122 { c - 32 } else { c };
+        if up != e[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The decimal number of `n` digits at `p` (0 if there is none).
+unsafe fn number(p: usize, n: usize) -> u32 {
+    let mut v = 0;
+    let mut i = 0;
+    while i < n && i < 6 {
+        let c = *((p + i) as *const u8) as u32;
+        if c < 48 || c > 57 {
+            break;
+        }
+        v = v * 10 + c - 48;
+        i += 1;
+    }
+    v
+}
+
+unsafe fn help() {
+    log(b"BOOTX64.EFI [options] [FILE.MOD]   (from the UEFI shell; or options and song\r\n");
+    log(b"in RTRACK.CFG next to the program; without a song NEON.MOD)\r\n");
+    log(b"  /B  benchmark: every view for 15 s, then a table (also in BENCH.TXT)\r\n");
+    log(b"  /G  keep the firmware's screen mode (often the screen's own resolution)\r\n");
+    log(b"  /N  no sound (the processor's time stamp counter runs the clock)\r\n");
+    log(b"  /?  this help\r\n");
+}
+
+// ------------------------------------------------------------------ screen
+
+/// Finds the Graphics Output Protocol, chooses and sets the screen mode and clears it.
+unsafe fn screen_init() -> bool {
+    let mut g: usize = 0;
+    if ((*BS).locate_protocol)(&GOP_GUID, 0, &mut g) != 0 || g == 0 {
+        log(b"No graphics output (the firmware has no GOP).\r\n");
+        return false;
+    }
+    GOP = g as *mut Gop;
+    let m = (*GOP).mode;
+    MODE0 = (*m).mode;
+    let mut best = MODE0;
+    if !KEEP_MODE {
+        // the smallest mode with room for the picture enlarged twice: the least to copy
+        let mut best_px = 0xFFFF_FFFF_u64;
+        let mut i = 0;
+        while i < (*m).max_mode {
+            let mut size = 0usize;
+            let mut info: *const ModeInfo = 0 as *const ModeInfo;
+            if ((*GOP).query_mode)(GOP, i, &mut size, &mut info) == 0 && info as usize != 0 {
+                let w = (*info).width as u64;
+                let h = (*info).height as u64;
+                if w >= 640 && h >= 400 && w * h < best_px {
+                    best = i;
+                    best_px = w * h;
+                }
+                ((*BS).free_pool)(info as usize);
+            }
+            i += 1;
+        }
+    }
+    if best != MODE0 {
+        if ((*GOP).set_mode)(GOP, best) == 0 {
+            MODE_SET = true;
+        } else {
+            log(b"Screen mode ");
+            log_dec(best);
+            log(b" cannot be set.\r\n");
+        }
+    }
+    let info = (*m).info;
+    SCR_W = (*info).width;
+    SCR_H = (*info).height;
+    STRIDE = (*info).stride as usize;
+    FMT = (*info).format;
+    FB = if FMT <= 1 { (*m).fb_base as usize } else { 0 };
+    let sx = SCR_W as usize / 320;
+    let sy = SCR_H as usize / 200;
+    SCALE = if sx < sy { sx } else { sy };
+    if SCALE > MAX_SCALE {
+        SCALE = MAX_SCALE;
+    }
+    if SCALE < 1 {
+        log(b"The screen is smaller than 320 x 200.\r\n");
+        screen_done();
+        return false;
+    }
+    OX = (SCR_W as usize - 320 * SCALE) / 2;
+    OY = (SCR_H as usize - 200 * SCALE) / 2;
+    if FB == 0 {
+        FMT = 1; // Blt takes bytes B, G, R
+    }
+    let mut black = 0u32;
+    ((*GOP).blt)(
+        GOP,
+        &mut black,
+        BLT_VIDEO_FILL,
+        0,
+        0,
+        0,
+        0,
+        SCR_W as usize,
+        SCR_H as usize,
+        0,
+    );
+    let mut i = 0;
+    while i < 64000 {
+        SHOWN[i] = 0xFF00_0000; // matches no pixel: the first frame is drawn completely
+        i += 1;
+    }
+    log(b"Screen ");
+    log_dec(SCR_W);
+    log(b" x ");
+    log_dec(SCR_H);
+    log(b" (mode ");
+    log_dec((*m).mode);
+    log(b" of ");
+    log_dec((*m).max_mode);
+    log(b"), picture enlarged ");
+    log_dec(SCALE as u32);
+    log(b" times, ");
+    if FB != 0 {
+        log(b"framebuffer at ");
+        log_hex(((*m).fb_base >> 32) as u32, 8);
+        log_hex((*m).fb_base as u32, 8);
+    } else {
+        log(b"copied with Blt");
+    }
+    log(b"\r\n");
+    true
+}
+
+/// Gives the firmware its screen mode back and clears the text console.
+unsafe fn screen_done() {
+    if MODE_SET {
+        ((*GOP).set_mode)(GOP, MODE0);
+        MODE_SET = false;
+    }
+    let co = (*ST).con_out;
+    ((*co).clear_screen)(co);
+}
+
+// ------------------------------------------------------------------ sound and clock
+
+/// The timer event (at TPL_CALLBACK): mixes the blocks that are due, like timer 0 in DOS.
+extern "efiapi" fn tick(_event: usize, _ctx: usize) {
+    unsafe {
+        TICKS += 1;
+        if !RUNNING {
+            return;
+        }
+        let mut hang = false;
+        let mut n = 0;
+        if HDA {
+            while n < HDA_BLOCKS && hda_block_left(NEXT_BLOCK) {
+                if block_done() {
+                    hang = true;
+                }
+                n += 1;
+            }
+        } else {
+            let due = ((rt_tsc() - T0) / TSC_BLOCK) as u32;
+            while N_IRQ < due && n < 8 {
+                if block_done() {
+                    hang = true;
+                }
+                n += 1;
+            }
+        }
+        if hang {
+            RUNNING = false;
+            HUNG = true;
+            hda_stop();
+        }
+    }
+}
+
+/// Starts playback: the whole buffer mixed ahead, the stream running (if there is sound),
+/// then the timer event every 2 ms (or as often as the firmware's timer allows).
+unsafe fn timer_start() -> bool {
+    let mut b = 0;
+    while b < OUT.blocks {
+        fill_block(b);
+        b += 1;
+    }
+    NEXT_BLOCK = 0;
+    if HDA && !hda_start() {
+        log(b"Playing without sound.\r\n");
+        SILENT = true;
+    }
+    TSC_BLOCK = TSC_MS * 1000.0 * BLOCK as f64 / OUT.rate as f64;
+    T0 = rt_tsc();
+    NEXT_FRAME = T0;
+    if ((*BS).create_event)(EVT_TIMER_NOTIFY, TPL_CALLBACK, tick, 0, &raw mut EVENT) != 0 {
+        log(b"The firmware has no timer event.\r\n");
+        return false;
+    }
+    RUNNING = true;
+    T_TICKS = rt_tsc();
+    ((*BS).set_timer)(EVENT, TIMER_PERIODIC, 20_000);
+    true
+}
+
+/// Stops the timer event and the sound.
+unsafe fn sound_stop() {
+    RUNNING = false;
+    if EVENT != 0 {
+        ((*BS).set_timer)(EVENT, TIMER_CANCEL, 0);
+        ((*BS).close_event)(EVENT);
+        EVENT = 0;
+    }
+    hda_stop();
+}
+
+/// Clock rate of the time stamp counter, measured against the firmware's Stall (20 ms).
+unsafe fn measure_tsc() {
+    let t = rt_tsc();
+    ((*BS).stall)(20_000);
+    TSC_MS = (rt_tsc() - t) / 20.0;
+    if TSC_MS < 1000.0 {
+        TSC_MS = 1000.0; // keeps the arithmetic sane if Stall does not wait
+    }
+}
+
+// ------------------------------------------------------------------ entry point
+
+/// The program, started by the firmware (boot menu, or the UEFI shell).
+#[no_mangle]
+pub extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
+    unsafe {
+        ST = st as *mut SystemTable;
+        BS = (*ST).boot;
+        HAS_TSC = true;
+        log(b"RUSTRACKER for UEFI\r\n");
+        ((*BS).set_watchdog_timer)(0, 0, 0, 0); // else the firmware resets after 5 minutes
+        measure_tsc();
+        if !open_volume(image) {
+            log(b"The volume of the program cannot be read.\r\n");
+        }
+        // options: RTRACK.CFG next to the program first, then the shell's command line
+        let cfg = b"RTRACK.CFG";
+        let (c, cn) = read_file((&raw const cfg[0]) as usize, 10, true);
+        if c != 0 {
+            parse_options(phys(c), cn, false);
+        }
+        options_from_ucs2(CMD, CMD_N);
+        if HELP {
+            help();
+            return finish(0);
+        }
+        // the song: as given, else NEON.MOD next to the program or in the root
+        let (mut m, mut mn) = (0u32, 0usize);
+        if SONG_N > 0 {
+            let r = read_file((&raw const SONG[0]) as usize, SONG_N, true);
+            m = r.0;
+            mn = r.1;
+        } else {
+            let neon = b"NEON.MOD";
+            let r = read_file((&raw const neon[0]) as usize, 8, true);
+            m = r.0;
+            mn = r.1;
+            if m == 0 {
+                let r = read_file((&raw const neon[0]) as usize, 8, false);
+                m = r.0;
+                mn = r.1;
+            }
+        }
+        if m == 0 {
+            log(b"The song cannot be read (");
+            if SONG_N > 0 {
+                let mut i = 0;
+                while i < SONG_N {
+                    log_byte(SONG[i] as u32);
+                    i += 1;
+                }
+            } else {
+                log(b"NEON.MOD");
+            }
+            log(b").\r\n");
+            return finish(3);
+        }
+        log(b"CPU ");
+        log_dec((TSC_MS / 1000.0 + 0.5) as u32);
+        log(b" MHz, song ");
+        log_dec(mn as u32);
+        log(b" bytes\r\n");
+        if !SILENT {
+            VOLUME = VOL_HDA;
+            if hda_init(VOLUME, VOL_MAX) {
+                log(b"Volume (keys + and -): ");
+                if hda_volume(VOLUME, VOL_MAX) {
+                    log(b"amplifier of the codec\r\n");
+                } else {
+                    VOL_GAIN = VOL_GAINS[VOLUME as usize];
+                    log(b"in the mixing\r\n");
+                }
+            } else {
+                log(b"Playing without sound.\r\n");
+                SILENT = true;
+            }
+        }
+        if HDA {
+            let (rate, buf, bytes) = hda_buffer();
+            OUT = Out {
+                rate,
+                sixteen: true,
+                buf,
+                block_bytes: bytes,
+                blocks: HDA_BLOCKS,
+            };
+        } else {
+            VOLUME = VOL_MAX;
+            VOL_GAIN = 1024;
+            OUT = Out {
+                rate: 44100,
+                sixteen: true,
+                buf: alloc_low(2 * BLOCK as usize * 4),
+                block_bytes: BLOCK * 4,
+                blocks: 2,
+            };
+        }
+        if OUT.buf == 0 {
+            log(b"No memory for the sound buffer.\r\n");
+            return finish(4);
+        }
+        if mp_load_ptr(phys(m) as *const u8, mn, OUT.rate as f32) <= 0 {
+            log(b"Could not read the MOD file.\r\n");
+            hda_stop();
+            return finish(3);
+        }
+        if HDA {
+            log(b"HD Audio, ");
+            log_dec(HDA_BLOCKS);
+            log(b" blocks, a timer event polls the stream, ");
+        } else {
+            log(b"No sound: the time stamp counter runs the clock, ");
+        }
+        log_dec(OUT.rate);
+        log(b" Hz\r\n");
+        if !screen_init() {
+            hda_stop();
+            return finish(6);
+        }
+        let co = (*ST).con_out;
+        ((*co).enable_cursor)(co, false);
+        vis_set_views(0x7F); // all views: today's PCs are fast enough
+        vis_event(2);
+        vis_set_playing(1);
+        if BENCH_SECS > 0.0 {
+            vis_bench_start(BENCH_SECS);
+        }
+        let hda = HDA;
+        let ok = timer_start() && main_loop();
+        let secs = (rt_tsc() - T_TICKS) / (TSC_MS * 1000.0);
+        sound_stop();
+        screen_done();
+        if HUNG {
+            log(b"The main loop has not finished a frame for 30 seconds.\r\n");
+        }
+        if !ok {
+            if hda {
+                log(b"The HD Audio stream does not move.\r\n");
+            } else {
+                log(b"The firmware's timer event has not come once.\r\n");
+            }
+            return finish(5);
+        }
+        log(b"Stopped after ");
+        log_dec(N_IRQ);
+        if hda {
+            log(b" blocks (HD Audio), ");
+        } else {
+            log(b" blocks (timer event), ");
+        }
+        log(b"timer event ");
+        log_dec(if secs > 0.0 {
+            (TICKS as f64 / secs + 0.5) as u32
+        } else {
+            0
+        });
+        log(b" times per second.\r\n");
+        log_bench();
+        log(b"Bye!\r\n");
+        finish(0)
+    }
+}
+
+/// Appends the table of the last benchmark (if any) and its details to the messages and
+/// writes them to BENCH.TXT.
+unsafe fn log_bench() {
+    let n = vis_bench_len() as usize;
+    if n == 0 {
+        return;
+    }
+    log(b"\r\n");
+    BENCH_AT = LOG_N;
+    let p = vis_bench_text() as usize;
+    let mut i = 0;
+    while i < n {
+        log_byte(*((p + i) as *const u8) as u32);
+        i += 1;
+    }
+    log_details();
+    let start = BENCH_AT;
+    let ok = write_file(
+        b"BENCH.TXT",
+        (&raw const LOG[start]) as usize,
+        LOG_N - start,
+    );
+    if ok {
+        log(b"(also written to BENCH.TXT)\r\n\r\n");
+    }
+}
+
+/// The end: writes the messages to RTRACK.LOG and the console, then switches off (/O),
+/// returns to the shell, or waits for a key and returns to the firmware.
+unsafe fn finish(code: Status) -> Status {
+    write_file(b"RTRACK.LOG", (&raw const LOG[0]) as usize, LOG_N);
+    print_log();
+    if POWER_OFF {
+        ((*(*ST).runtime).reset_system)(RESET_SHUTDOWN, 0, 0, 0);
+    }
+    if !SHELL && QUIT_MS == 0.0 && !BENCH_QUIT {
+        LOG_N = 0;
+        log(b"Press a key to return to the firmware.\r\n");
+        print_log();
+        while next_key() < 0 {
+            ((*BS).stall)(10_000);
+        }
+    }
+    code
+}

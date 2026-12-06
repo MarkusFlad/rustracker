@@ -1,0 +1,736 @@
+/* Linux test harness of the UEFI edition: plays the firmware for uefi/uefi.rs, so that the
+ * program can run without a PC or an emulator (built by `uefi/build.sh harness`).
+ *
+ * It provides the boot services the program uses (memory, timer event with priority levels,
+ * Stall, protocols), the text console, a Graphics Output Protocol with a framebuffer, the
+ * loaded image with its device path, a file system on a host directory, and the program's
+ * runtime functions (port I/O, device memory, time stamp counter). With -a it adds an Intel
+ * HD Audio controller with a small codec (DAC 2 -> line out 3, like QEMU's hda-output):
+ * PCI configuration space, registers, command rings and an output stream that "plays" its
+ * buffer in real time, writes it to a WAV file and counts blocks that were played twice
+ * without being refilled.
+ *
+ *   harness DIR [options]       DIR = root of the volume
+ *     -p PATH     program's path on the volume, nodes separated by | (\EFI\BOOT\BOOTX64.EFI)
+ *     -c TEXT     command line (as from the UEFI shell)
+ *     -k KEYS     keys: ms:key,... with key a character or esc, up, down, left, right
+ *     -m MODES    screen modes WxH,... (1024x768,640x480,800x600); the first is current
+ *     -f N        pixel format 0 (RGB), 1 (BGR), 2 (bit masks) or 3 (Blt only)
+ *     -s N        extra pixels per framebuffer line
+ *     -t US       period of the firmware's timer (10000)
+ *     -a          HD Audio controller;  -w FILE: write what it plays as WAV
+ *     -o FILE     the last picture as PPM
+ *
+ * Exit code: the program's status, or 100 + n if a check fails.
+ */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+#include <x86intrin.h>
+
+#define EFIAPI __attribute__((ms_abi))
+typedef uint64_t STATUS;
+#define OK 0
+#define E_INVALID 0x8000000000000002ULL
+#define E_UNSUPPORTED 0x8000000000000003ULL
+#define E_NOT_READY 0x8000000000000006ULL
+#define E_NOT_FOUND 0x800000000000000EULL
+
+typedef struct {
+    uint32_t a;
+    uint16_t b, c;
+    uint8_t d[8];
+} Guid;
+static const Guid LOADED_IMAGE = {0x5B1B31A1, 0x9562, 0x11D2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+static const Guid FILE_SYSTEM = {0x964E5B22, 0x6459, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+static const Guid GOP_GUID = {0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
+
+extern STATUS EFIAPI efi_main(void *image, void *st);
+
+static int failures;
+static void fail(const char *what) {
+    printf("[harness] CHECK FAILED: %s\n", what);
+    failures++;
+}
+
+static double now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1e6 + t.tv_nsec / 1e3;
+}
+static double t_start;
+
+/* memory below 4 GB, as the program asks for (device addresses are 32-bit) */
+static void *low_alloc(size_t n) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_32BIT, -1, 0);
+    if (p == MAP_FAILED || (uintptr_t)p + n > 0x100000000ULL) {
+        fprintf(stderr, "no memory below 4 GB\n");
+        exit(99);
+    }
+    return p;
+}
+
+/* ------------------------------------------------------------------ fake HD Audio */
+
+#define CAD 2             /* codec address, as on the Haswell board */
+#define HDA_DEV 0x1B      /* 00:1B.0, Intel 8C20 */
+#define SD0 0x100         /* output stream descriptor 0 (four input streams before it) */
+static int hda_on;
+static uint8_t cfg[256];
+static uint8_t *bar;      /* 16 KB of registers */
+static uint32_t cf8;
+static uint32_t corb_rp, rirb_wp;
+static int running;
+static double run_t0;
+static uint64_t played;   /* bytes of the stream played so far */
+static uint32_t sums[8];
+static int seen[8];
+static long stale, blocks_played, loud_frames, frames_out;
+static FILE *wav;
+static uint32_t dac_amp = 0xFFFF, dac_stream = 0xFFFF, dac_fmt, pin_ctl, verbs;
+
+static uint32_t rd32(uint32_t off) { uint32_t v; memcpy(&v, bar + off, 4); return v; }
+static void wr32(uint32_t off, uint32_t v) { memcpy(bar + off, &v, 4); }
+static uint16_t rd16(uint32_t off) { uint16_t v; memcpy(&v, bar + off, 2); return v; }
+static void wr16(uint32_t off, uint16_t v) { memcpy(bar + off, &v, 2); }
+
+static uint32_t param(uint32_t nid, uint32_t p) {
+    switch (nid * 256 + p) {
+    case 0x000: return 0x1AF40022;           /* vendor and device */
+    case 0x004: return (1 << 16) | 1;        /* root: function group 1 */
+    case 0x105: return 1;                    /* audio function group */
+    case 0x104: return (2 << 16) | 2;        /* widgets 2 and 3 */
+    case 0x10A: return (1 << 17) | (1 << 5) | (1 << 6); /* 16 bit, 44.1 and 48 kHz */
+    case 0x10B: return 1;                    /* PCM */
+    case 0x112: return (3 << 16) | (0x4A << 8) | 0x4A; /* output amp: 75 steps of 0.25*4 dB */
+    case 0x209: return 0x000005;             /* DAC: stereo, output amp */
+    case 0x309: return 0x400101;             /* pin: stereo, connection list */
+    case 0x30C: return 0x10;                 /* pin: output */
+    case 0x30E: return 1;                    /* one connection */
+    }
+    return 0;
+}
+
+static uint32_t codec(uint32_t verb) {
+    uint32_t nid = (verb >> 20) & 0xFF, pay = verb & 0xFFFFF;
+    verbs++;
+    if ((verb >> 28) != CAD) return 0;
+    uint32_t v4 = pay >> 16;
+    if (v4 == 0x2) { if (nid == 2) dac_fmt = pay & 0xFFFF; return 0; }
+    if (v4 == 0x3) { if (nid == 2 && (pay & 0x8000)) dac_amp = pay & 0x7F; return 0; }
+    uint32_t id = pay >> 8, data = pay & 0xFF;
+    if (id == 0xF00) return param(nid, data);
+    if (id == 0xF02) return nid == 3 && data == 0 ? 0x02 : 0;
+    if (id == 0xF1C) return nid == 3 ? 0x01014010 : 0; /* line out, green jack */
+    if (id == 0x706 && nid == 2) dac_stream = data;
+    if (id == 0x707 && nid == 3) pin_ctl = data;
+    return 0;
+}
+
+static void corb_run(void) {
+    if (!(bar[0x4C] & 2) || !(bar[0x5C] & 2)) return;
+    uint32_t wp = rd16(0x48) & 0xFF;
+    uint64_t corb = rd32(0x40), rirb = rd32(0x50);
+    while (corb_rp != wp) {
+        corb_rp = (corb_rp + 1) & 0xFF;
+        uint32_t verb;
+        memcpy(&verb, (void *)(uintptr_t)(corb + corb_rp * 4), 4);
+        uint32_t resp[2] = {codec(verb), CAD};
+        rirb_wp = (rirb_wp + 1) & 0xFF;
+        memcpy((void *)(uintptr_t)(rirb + rirb_wp * 8), resp, 8);
+        wr16(0x58, rirb_wp);
+        bar[0x5D] |= 1;
+    }
+    wr16(0x4A, corb_rp);
+}
+
+static uint32_t stream_rate(void) { return rd16(SD0 + 0x12) & 0x4000 ? 44100 : 48000; }
+
+/* the stream "plays" up to now: what lies in its buffer goes to the WAV file; a block
+ * that comes round again unchanged (and not silent) was not refilled in time */
+static void hda_advance(void) {
+    static volatile int busy; /* the timer signal may come while the program reads LPIB */
+    if (!running || busy) return;
+    busy = 1;
+    uint32_t cbl = rd32(SD0 + 8), nb = (rd16(SD0 + 0x0C) & 0xFF) + 1;
+    if (cbl == 0 || nb > 8) { busy = 0; return; }
+    uint64_t target = (uint64_t)((now_us() - run_t0) * stream_rate() / 1e6) * 4;
+    uint64_t bdl = rd32(SD0 + 0x18);
+    while (played < target) {
+        uint32_t pos = played % cbl, e = 0, off = pos;
+        uint32_t ent[4];
+        for (;;) {
+            memcpy(ent, (void *)(uintptr_t)(bdl + e * 16), 16);
+            if (off < ent[2] || e + 1 >= nb) break;
+            off -= ent[2];
+            e++;
+        }
+        uint8_t *buf = (uint8_t *)(uintptr_t)ent[0];
+        if (off == 0) {
+            uint32_t sum = 0, any = 0;
+            for (uint32_t i = 0; i < ent[2]; i += 4) {
+                uint32_t w;
+                memcpy(&w, buf + i, 4);
+                sum = sum * 31 + w;
+                any |= w;
+            }
+            if (seen[e] && sum == sums[e] && any) {
+                stale++;
+                printf("[harness] block %u played again unchanged at %.0f ms (byte %llu)\n", e, (now_us() - t_start) / 1000, (unsigned long long)played);
+            }
+            sums[e] = sum;
+            seen[e] = 1;
+            blocks_played++;
+        }
+        uint32_t n = ent[2] - off;
+        if (n > target - played) n = target - played;
+        for (uint32_t i = 0; i + 4 <= n; i += 4) {
+            int16_t s[2];
+            memcpy(s, buf + off + i, 4);
+            if (abs(s[0]) > 300 || abs(s[1]) > 300) loud_frames++;
+            frames_out++;
+        }
+        if (wav) fwrite(buf + off, 1, n, wav);
+        played += n;
+    }
+    if (bar[0x70] & 1) { /* DMA position buffer: stream 4 (the first output stream) */
+        uint32_t lp = played % cbl;
+        memcpy((void *)(uintptr_t)(rd32(0x70) & ~0x7Fu) + 4 * 8, &lp, 4);
+    }
+    busy = 0;
+}
+
+static void mmio_write(uint32_t off, int size, uint32_t v) {
+    uint32_t old_ctl = rd32(SD0);
+    if (off == 0x0E && size == 2) { wr16(0x0E, rd16(0x0E) & ~v); return; } /* STATESTS */
+    if (off == 0x5D && size == 1) { bar[0x5D] &= ~v; return; }             /* RIRBSTS */
+    if (off == 0x4A) {                                                     /* CORBRP */
+        if (v & 0x8000) wr16(0x4A, 0x8000);
+        else { corb_rp = 0; wr16(0x4A, 0); }
+        return;
+    }
+    if (off == 0x58) { if (v & 0x8000) { rirb_wp = 0; wr16(0x58, 0); } return; } /* RIRBWP */
+    if (off == 0x4E || off == 0x5E) { bar[off] = 0x40 | (v & 3); return; }     /* sizes */
+    memcpy(bar + off, &v, size);
+    if (off == 0x08) { /* GCTL: CRST */
+        if (v & 1) wr16(0x0E, 1 << CAD);
+        else { wr16(0x0E, 0); corb_rp = rirb_wp = 0; bar[0x4C] = bar[0x5C] = 0; }
+    }
+    if (off == 0x48) corb_run();
+    if (off >= SD0 && off < SD0 + 4) {
+        uint32_t ctl = rd32(SD0);
+        if (off == SD0 + 3 || size == 4) bar[SD0 + 3] = 0; /* status bits: write 1 to clear */
+        if ((ctl & 2) && !(old_ctl & 2)) { running = 1; run_t0 = now_us(); played = 0; memset(seen, 0, sizeof seen); }
+        if (!(ctl & 2) && (old_ctl & 2)) { hda_advance(); running = 0; }
+    }
+}
+
+static uint32_t mmio_read(uint32_t off, int size) {
+    if (off == 0x00) wr16(0, 0x4401);      /* GCAP: 4 output, 4 input streams, 64-bit */
+    if (off == 0x30) wr32(0x30, (uint32_t)((now_us() - t_start) * 24)); /* WALCLK, 24 MHz */
+    if (off == SD0 + 4) {                  /* LPIB */
+        hda_advance();
+        uint32_t cbl = rd32(SD0 + 8);
+        wr32(SD0 + 4, running && cbl ? (uint32_t)(played % cbl) : 0);
+    }
+    uint32_t v = 0;
+    memcpy(&v, bar + off, size);
+    return v;
+}
+
+static int in_bar(const void *p) {
+    return hda_on && (const uint8_t *)p >= bar && (const uint8_t *)p < bar + 0x4000;
+}
+
+static void hda_setup(void) {
+    bar = low_alloc(0x4000);
+    memset(cfg, 0, sizeof cfg);
+    uint32_t id = 0x8C208086, cls = 0x04030005, b = (uint32_t)(uintptr_t)bar | 4;
+    memcpy(cfg, &id, 4);
+    cfg[6] = 0x10;                         /* status: capability list */
+    memcpy(cfg + 8, &cls, 4);
+    memcpy(cfg + 0x10, &b, 4);
+    cfg[0x34] = 0x50;
+    cfg[0x50] = 1;                         /* power management, D0 */
+    cfg[0x54] = 0;
+    cfg[0x78] = 0x00; cfg[0x79] = 0x08;    /* DEVC: no snoop set, as some firmware leaves it */
+    hda_on = 1;
+}
+
+/* ------------------------------------------------------------------ the program's runtime */
+
+uint32_t inb(uint32_t port) { (void)port; return port == 0x80 ? 0 : 0xFF; }
+void outb(uint32_t port, uint32_t v) { (void)port; (void)v; }
+uint32_t inl(uint32_t port) {
+    if (port != 0xCFC) return 0xFFFFFFFF;
+    uint32_t bus = (cf8 >> 16) & 0xFF, dev = (cf8 >> 11) & 31, fn = (cf8 >> 8) & 7, reg = cf8 & 0xFC;
+    if (!hda_on || bus != 0 || dev != HDA_DEV || fn != 0) return 0xFFFFFFFF;
+    uint32_t v;
+    memcpy(&v, cfg + reg, 4);
+    return v;
+}
+void outl(uint32_t port, uint32_t v) {
+    if (port == 0xCF8) { cf8 = v; return; }
+    if (port != 0xCFC || !hda_on) return;
+    uint32_t dev = (cf8 >> 11) & 31, reg = cf8 & 0xFC;
+    if (dev != HDA_DEV || reg < 4 || (reg >= 8 && reg < 0x18)) return; /* id, class, BAR stay */
+    memcpy(cfg + reg, &v, 4);
+}
+uint32_t peek8(const uint8_t *a) { return in_bar(a) ? mmio_read(a - bar, 1) : *(volatile uint8_t *)a; }
+uint32_t peek16(const uint16_t *a) { return in_bar(a) ? mmio_read((uint8_t *)a - bar, 2) : *(volatile uint16_t *)a; }
+uint32_t peek32(const uint32_t *a) { return in_bar(a) ? mmio_read((uint8_t *)a - bar, 4) : *(volatile uint32_t *)a; }
+void poke8(uint8_t *a, uint32_t v) { if (in_bar(a)) mmio_write(a - bar, 1, v); else *(volatile uint8_t *)a = v; }
+void poke16(uint16_t *a, uint32_t v) { if (in_bar(a)) mmio_write((uint8_t *)a - bar, 2, v); else *(volatile uint16_t *)a = v; }
+void poke32(uint32_t *a, uint32_t v) { if (in_bar(a)) mmio_write((uint8_t *)a - bar, 4, v); else *(volatile uint32_t *)a = v; }
+double rt_tsc(void) { return (double)__rdtsc(); }
+
+/* ------------------------------------------------------------------ boot services */
+
+static void EFIAPI missing(void) {
+    fprintf(stderr, "[harness] the program called a service the harness does not have\n");
+    exit(98);
+}
+
+static volatile int tpl = 4, pending;
+static void(EFIAPI *notify)(void *, void *);
+static void *notify_ctx;
+static long ticks;
+static long timer_us = 10000;
+
+static void dispatch(void) {
+    int save = tpl;
+    tpl = 8;
+    notify((void *)0x1000, notify_ctx);
+    tpl = save;
+}
+static void on_alarm(int sig) {
+    (void)sig;
+    hda_advance();
+    ticks++;
+    if (!notify) return;
+    if (tpl >= 8) pending = 1;
+    else dispatch();
+}
+static uint64_t EFIAPI raise_tpl(uint64_t t) { uint64_t old = tpl; tpl = t; return old; }
+static void EFIAPI restore_tpl(uint64_t t) {
+    tpl = t;
+    while (pending && tpl < 8) { pending = 0; dispatch(); }
+}
+static STATUS EFIAPI allocate_pages(uint32_t type, uint32_t mem, uint64_t pages, uint64_t *addr) {
+    (void)mem;
+    if (type != 1 || *addr < 0xFFFFFFFF) return E_INVALID;
+    *addr = (uint64_t)(uintptr_t)low_alloc(pages * 4096);
+    return OK;
+}
+static STATUS EFIAPI free_pool(void *p) { free(p); return OK; }
+static STATUS EFIAPI create_event(uint32_t type, uint64_t t, void(EFIAPI *fn)(void *, void *), void *ctx, void **ev) {
+    if (type != 0x80000200 || t != 8) return E_INVALID;
+    notify = fn;
+    notify_ctx = ctx;
+    *ev = (void *)0x1000;
+    return OK;
+}
+static void set_itimer(long us) {
+    struct itimerval it = {{0, us}, {0, us}};
+    setitimer(ITIMER_REAL, &it, NULL);
+}
+static STATUS EFIAPI set_timer(void *ev, uint32_t type, uint64_t t100ns) {
+    (void)ev;
+    long us = t100ns / 10;
+    set_itimer(type == 0 ? 0 : (us > timer_us ? us : timer_us));
+    return OK;
+}
+static STATUS EFIAPI close_event(void *ev) { (void)ev; set_itimer(0); notify = NULL; return OK; }
+static STATUS EFIAPI stall(uint64_t us) {
+    double end = now_us() + us;
+    while (now_us() < end) {}
+    return OK;
+}
+static STATUS EFIAPI set_watchdog(uint64_t t, uint64_t code, uint64_t n, void *d) { (void)code; (void)n; (void)d; return t == 0 ? OK : E_INVALID; }
+
+/* ------------------------------------------------------------------ console */
+
+typedef struct { uint16_t scan, ch; } Key;
+static struct { long ms; uint16_t scan, ch; } keys[64];
+static int n_keys, next_key;
+static STATUS EFIAPI in_reset(void *t, uint8_t e) { (void)t; (void)e; return OK; }
+static STATUS EFIAPI read_key(void *t, Key *k) {
+    (void)t;
+    if (next_key < n_keys && (now_us() - t_start) / 1000 >= keys[next_key].ms) {
+        k->scan = keys[next_key].scan;
+        k->ch = keys[next_key].ch;
+        printf("[harness] key %u/%u at %.0f ms\n", k->scan, k->ch, (now_us() - t_start) / 1000);
+        next_key++;
+        return OK;
+    }
+    return E_NOT_READY;
+}
+static STATUS EFIAPI out_string(void *t, const uint16_t *s) {
+    (void)t;
+    for (; *s; s++) if (*s != 13) putchar(*s < 128 ? *s : '?');
+    fflush(stdout);
+    return OK;
+}
+static STATUS EFIAPI out_ok(void *t) { (void)t; return OK; }
+static STATUS EFIAPI out_cursor(void *t, uint8_t on) { (void)t; (void)on; return OK; }
+
+/* ------------------------------------------------------------------ graphics output */
+
+typedef struct {
+    uint32_t version, w, h, format, masks[4], stride;
+} ModeInfo;
+typedef struct {
+    uint32_t max_mode, mode;
+    ModeInfo *info;
+    uint64_t info_size, fb_base, fb_size;
+} GopMode;
+static ModeInfo modes[16], cur_info;
+static GopMode gop_mode;
+static int n_modes, pix_format = 1, pad;
+static uint32_t *fb;        /* also for "Blt only", where the program cannot see it */
+static uint32_t *snap;      /* the picture before the last mode change */
+static ModeInfo snap_info;
+
+static uint32_t to_native(uint32_t bgr) { /* Blt pixels are B, G, R; format 0 is R, G, B */
+    return pix_format == 0 ? ((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF) : bgr;
+}
+static STATUS EFIAPI gop_query(void *t, uint32_t m, uint64_t *size, ModeInfo **info) {
+    (void)t;
+    if (m >= (uint32_t)n_modes) return E_INVALID;
+    *info = malloc(sizeof(ModeInfo));
+    **info = modes[m];
+    *size = sizeof(ModeInfo);
+    return OK;
+}
+static STATUS EFIAPI gop_set(void *t, uint32_t m) {
+    (void)t;
+    if (m >= (uint32_t)n_modes) return E_INVALID;
+    if (fb) {
+        free(snap);
+        snap = fb;
+        snap_info = cur_info;
+    }
+    cur_info = modes[m];
+    fb = calloc((size_t)cur_info.stride * cur_info.h, 4);
+    gop_mode.mode = m;
+    gop_mode.info = &cur_info;
+    gop_mode.fb_base = pix_format <= 2 ? (uint64_t)(uintptr_t)fb : 0;
+    gop_mode.fb_size = (uint64_t)cur_info.stride * cur_info.h * 4;
+    return OK;
+}
+static STATUS EFIAPI gop_blt(void *t, uint32_t *buf, uint32_t op, uint64_t sx, uint64_t sy, uint64_t dx, uint64_t dy, uint64_t w, uint64_t h, uint64_t delta) {
+    (void)t;
+    if (dx + w > cur_info.w || dy + h > cur_info.h) return E_INVALID;
+    if (delta == 0) delta = w * 4;
+    for (uint64_t y = 0; y < h; y++)
+        for (uint64_t x = 0; x < w; x++) {
+            uint32_t c = op == 0 ? buf[0] : buf[(sy + y) * (delta / 4) + sx + x];
+            if (op == 0 || op == 2) fb[(dy + y) * cur_info.stride + dx + x] = to_native(c);
+            else return E_UNSUPPORTED;
+        }
+    return OK;
+}
+
+/* the picture: black around it, every pixel of the frame a uniform square, not all one colour */
+static void check_picture(const uint32_t *p, const ModeInfo *m, const char *ppm) {
+    int sx = m->w / 320, sy = m->h / 200, s = sx < sy ? sx : sy;
+    if (s > 8) s = 8;
+    int ox = (m->w - 320 * s) / 2, oy = (m->h - 200 * s) / 2;
+    long outside = 0, uneven = 0, colours = 0;
+    uint32_t first = p[oy * m->stride + ox];
+    for (uint32_t y = 0; y < m->h; y++)
+        for (uint32_t x = 0; x < m->w; x++) {
+            uint32_t c = p[y * m->stride + x] & 0xFFFFFF;
+            int in = (int)x >= ox && (int)x < ox + 320 * s && (int)y >= oy && (int)y < oy + 200 * s;
+            if (!in) { if (c) outside++; continue; }
+            uint32_t tl = p[(oy + ((int)y - oy) / s * s) * m->stride + ox + ((int)x - ox) / s * s] & 0xFFFFFF;
+            if (c != tl) uneven++;
+            if (c != (first & 0xFFFFFF)) colours++;
+        }
+    printf("[harness] picture %ux%u enlarged %d times at %d,%d: %ld pixels differ from the first\n", m->w, m->h, s, ox, oy, colours);
+    if (outside) fail("pixels outside the picture");
+    if (uneven) fail("enlarged pixels are not uniform");
+    if (colours < 1000) fail("the picture is (almost) one colour");
+    if (ppm) {
+        FILE *f = fopen(ppm, "wb");
+        fprintf(f, "P6 %u %u 255\n", m->w, m->h);
+        for (uint32_t y = 0; y < m->h; y++)
+            for (uint32_t x = 0; x < m->w; x++) {
+                uint32_t c = p[y * m->stride + x];
+                uint8_t rgb[3] = {c >> 16, c >> 8, c};
+                if (pix_format == 0) { rgb[0] = c; rgb[2] = c >> 16; }
+                fwrite(rgb, 1, 3, f);
+            }
+        fclose(f);
+    }
+}
+
+/* ------------------------------------------------------------------ loaded image, files */
+
+typedef struct {
+    uint32_t revision;
+    void *parent, *system_table, *device;
+    uint8_t *file_path;
+    void *reserved;
+    uint32_t options_size;
+    uint16_t *options;
+    void *image_base;
+    uint64_t image_size;
+    uint32_t code_type, data_type;
+    void *unload;
+} LoadedImage;
+
+typedef struct File File;
+struct File {
+    uint64_t revision;
+    STATUS(EFIAPI *open)(File *, File **, const uint16_t *, uint64_t, uint64_t);
+    STATUS(EFIAPI *close)(File *);
+    STATUS(EFIAPI *del)(File *);
+    STATUS(EFIAPI *read)(File *, uint64_t *, void *);
+    STATUS(EFIAPI *write)(File *, uint64_t *, const void *);
+    STATUS(EFIAPI *get_pos)(File *, uint64_t *);
+    STATUS(EFIAPI *set_pos)(File *, uint64_t);
+    void *get_info, *set_info, *flush;
+    FILE *f;
+    char path[1024];
+};
+static const char *root_dir;
+static File root;
+
+/* a path on the volume (\ separated, any case, as FAT) in the host directory */
+static void host_path(const uint16_t *name, char *out, int create) {
+    snprintf(out, 1024, "%s", root_dir);
+    char part[256];
+    int n = 0;
+    for (const uint16_t *s = name;; s++) {
+        if (*s == '\\' || *s == '/' || *s == 0) {
+            if (n) {
+                part[n] = 0;
+                int found = 0;
+                DIR *d = opendir(out);
+                struct dirent *e;
+                while (d && (e = readdir(d)))
+                    if (!strcasecmp(e->d_name, part)) {
+                        size_t l = strlen(out);
+                        snprintf(out + l, 1024 - l, "/%s", e->d_name);
+                        found = 1;
+                        break;
+                    }
+                if (d) closedir(d);
+                if (!found) {
+                    size_t l = strlen(out);
+                    snprintf(out + l, 1024 - l, "/%s", part);
+                    if (!create) return;
+                }
+                n = 0;
+            }
+            if (*s == 0) return;
+        } else if (n < 255) part[n++] = (char)*s;
+    }
+}
+static STATUS EFIAPI f_close(File *f) { if (f->f) fclose(f->f); free(f); return OK; }
+static STATUS EFIAPI f_delete(File *f) { if (f->f) fclose(f->f); remove(f->path); free(f); return OK; }
+static STATUS EFIAPI f_read(File *f, uint64_t *n, void *b) { *n = fread(b, 1, *n, f->f); return OK; }
+static STATUS EFIAPI f_write(File *f, uint64_t *n, const void *b) { *n = fwrite(b, 1, *n, f->f); return OK; }
+static STATUS EFIAPI f_get_pos(File *f, uint64_t *p) { *p = ftell(f->f); return OK; }
+static STATUS EFIAPI f_set_pos(File *f, uint64_t p) {
+    if (p == ~0ULL) fseek(f->f, 0, SEEK_END);
+    else fseek(f->f, p, SEEK_SET);
+    return OK;
+}
+static STATUS EFIAPI f_open(File *dir, File **out, const uint16_t *name, uint64_t mode, uint64_t attr) {
+    (void)dir; (void)attr;
+    File *f = calloc(1, sizeof(File));
+    *f = root;
+    host_path(name, f->path, 1);
+    if (mode == 1) f->f = fopen(f->path, "rb");
+    else if (mode == 0x8000000000000003ULL) {
+        f->f = fopen(f->path, "r+b");
+        if (!f->f) f->f = fopen(f->path, "w+b");
+    } else { free(f); return E_INVALID; }
+    if (!f->f) { free(f); return E_NOT_FOUND; }
+    *out = f;
+    return OK;
+}
+static STATUS EFIAPI open_volume(void *fs, File **r) { (void)fs; *r = calloc(1, sizeof(File)); **r = root; return OK; }
+static struct { uint64_t revision; void *open_volume; } file_system = {0x10000, (void *)open_volume};
+
+/* ------------------------------------------------------------------ tables */
+
+static LoadedImage image;
+static int gop_used;
+static struct { uint64_t hdr[3]; void *f[44]; } bs;
+static struct { uint64_t hdr[3]; void *f[14]; } rs;
+static struct { void *reset, *read_key, *wait; } con_in = {(void *)in_reset, (void *)read_key, 0};
+static struct { int32_t max_mode, mode, attr, col, row; uint8_t visible; } text_mode = {1, 0, 7, 0, 0, 1};
+static struct { void *f[9]; void *mode; } con_out;
+static struct { void *query, *set, *blt; GopMode *mode; } gop = {(void *)gop_query, (void *)gop_set, (void *)gop_blt, &gop_mode};
+static struct {
+    uint64_t hdr[3];
+    void *vendor;
+    uint32_t revision;
+    void *cih, *ci, *coh, *co, *seh, *se, *rt, *bs;
+    uint64_t n;
+    void *tables;
+} st;
+
+static STATUS EFIAPI handle_protocol(void *h, const Guid *g, void **out) {
+    if (h == (void *)1 && !memcmp(g, &LOADED_IMAGE, 16)) { *out = &image; return OK; }
+    if (h == (void *)2 && !memcmp(g, &FILE_SYSTEM, 16)) { *out = &file_system; return OK; }
+    return E_UNSUPPORTED;
+}
+static STATUS EFIAPI locate_protocol(const Guid *g, void *reg, void **out) {
+    (void)reg;
+    if (!memcmp(g, &GOP_GUID, 16)) { gop_used = 1; *out = &gop; return OK; }
+    return E_NOT_FOUND;
+}
+
+static void report(STATUS status) {
+    set_itimer(0);
+    printf("\n[harness] status %llu, %ld timer ticks", (unsigned long long)status, ticks);
+    if (hda_on) {
+        printf(", %u verbs, DAC stream %02X format %04X amp %u, pin %02X\n", verbs, dac_stream, dac_fmt, dac_amp, pin_ctl);
+        printf("[harness] HD Audio played %ld blocks, %ld frames (%ld loud), %ld blocks not refilled\n", blocks_played, frames_out, loud_frames, stale);
+        if (dac_stream != 0x10) fail("the DAC does not listen to stream 1");
+        if (!(pin_ctl & 0x40)) fail("the line out is not switched on");
+        if (dac_fmt != (rd16(SD0 + 0x12) & 0xFFFF)) fail("DAC and stream formats differ");
+        if (frames_out < 44100) fail("the stream played less than a second");
+        if (loud_frames < frames_out / 4) fail("the stream is mostly silent");
+        if (stale) fail("blocks were played twice without being refilled");
+        if (running) fail("the stream still runs");
+    } else printf("\n");
+    if (wav) {
+        long n = ftell(wav) - 44;
+        uint32_t h[11] = {0x46464952, (uint32_t)n + 36, 0x45564157, 0x20746D66, 16, 0x00020001, 44100, 176400, 0x00100004, 0x61746164, (uint32_t)n};
+        fseek(wav, 0, SEEK_SET);
+        fwrite(h, 4, 11, wav);
+        fclose(wav);
+    }
+}
+
+static void EFIAPI reset_system(uint32_t type, STATUS status, uint64_t n, void *d) {
+    (void)n; (void)d;
+    printf("[harness] reset_system(%u)\n", type);
+    report(status);
+    exit(failures ? 100 + failures : (int)status);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) { fprintf(stderr, "usage: harness DIR [options]\n"); return 2; }
+    root_dir = argv[1];
+    const char *path = "\\EFI\\BOOT\\BOOTX64.EFI", *cmd = NULL, *mode_list = "1024x768,640x480,800x600", *ppm = NULL;
+    for (int i = 2; i < argc; i++) {
+        const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : "";
+        if (!strcmp(a, "-p")) path = v, i++;
+        else if (!strcmp(a, "-c")) cmd = v, i++;
+        else if (!strcmp(a, "-m")) mode_list = v, i++;
+        else if (!strcmp(a, "-f")) pix_format = atoi(v), i++;
+        else if (!strcmp(a, "-s")) pad = atoi(v), i++;
+        else if (!strcmp(a, "-t")) timer_us = atol(v), i++;
+        else if (!strcmp(a, "-o")) ppm = v, i++;
+        else if (!strcmp(a, "-a")) hda_setup();
+        else if (!strcmp(a, "-w")) { wav = fopen(v, "wb"); fseek(wav, 44, SEEK_SET); i++; }
+        else if (!strcmp(a, "-k")) {
+            for (const char *s = v; *s && n_keys < 64;) {
+                long ms = strtol(s, (char **)&s, 10);
+                if (*s++ != ':') break;
+                const char *names[] = {"up", "down", "right", "left", "esc"};
+                const uint16_t scans[] = {1, 2, 3, 4, 0x17};
+                keys[n_keys].ms = ms;
+                keys[n_keys].scan = 0;
+                keys[n_keys].ch = (uint16_t)*s;
+                for (int k = 0; k < 5; k++)
+                    if (!strncmp(s, names[k], strlen(names[k]))) { keys[n_keys].scan = scans[k]; keys[n_keys].ch = 0; s += strlen(names[k]) - 1; }
+                s++;
+                n_keys++;
+                if (*s == ',') s++;
+            }
+            i++;
+        } else { fprintf(stderr, "unknown option %s\n", a); return 2; }
+    }
+    for (const char *s = mode_list; *s && n_modes < 16;) {
+        uint32_t w = strtoul(s, (char **)&s, 10), h = strtoul(s + 1, (char **)&s, 10);
+        modes[n_modes] = (ModeInfo){0, w, h, (uint32_t)pix_format, {0xFF0000, 0xFF00, 0xFF, 0}, w + pad};
+        n_modes++;
+        if (*s == ',') s++;
+    }
+    gop_mode.max_mode = n_modes;
+    gop_set(NULL, 0);
+    free(snap);
+    snap = NULL;
+
+    /* device path: one file path node per part of the path, then the end node */
+    static uint8_t dp[1024];
+    size_t o = 0;
+    char p[512];
+    snprintf(p, sizeof p, "%s", path);
+    for (char *part = strtok(p, "|"); part; part = strtok(NULL, "|")) {
+        size_t n = strlen(part), len = 4 + 2 * (n + 1);
+        dp[o] = 4; dp[o + 1] = 4; dp[o + 2] = len & 0xFF; dp[o + 3] = len >> 8;
+        for (size_t k = 0; k <= n; k++) { dp[o + 4 + 2 * k] = k < n ? part[k] : 0; dp[o + 5 + 2 * k] = 0; }
+        o += len;
+    }
+    dp[o] = 0x7F; dp[o + 1] = 0xFF; dp[o + 2] = 4; dp[o + 3] = 0;
+    static uint16_t opts[512];
+    image.device = (void *)2;
+    image.file_path = dp;
+    if (cmd) {
+        size_t n = strlen(cmd);
+        for (size_t k = 0; k < n && k < 511; k++) opts[k] = (uint8_t)cmd[k];
+        image.options = opts;
+        image.options_size = 2 * (n + 1);
+    }
+    root = (File){0x10000, f_open, f_close, f_delete, f_read, f_write, f_get_pos, f_set_pos, NULL, NULL, NULL, NULL, ""};
+
+    for (int i = 0; i < 44; i++) bs.f[i] = (void *)missing;
+    for (int i = 0; i < 14; i++) rs.f[i] = (void *)missing;
+    bs.f[0] = (void *)raise_tpl;
+    bs.f[1] = (void *)restore_tpl;
+    bs.f[2] = (void *)allocate_pages;
+    bs.f[6] = (void *)free_pool;
+    bs.f[7] = (void *)create_event;
+    bs.f[8] = (void *)set_timer;
+    bs.f[11] = (void *)close_event;
+    bs.f[16] = (void *)handle_protocol;
+    bs.f[28] = (void *)stall;
+    bs.f[29] = (void *)set_watchdog;
+    bs.f[37] = (void *)locate_protocol;
+    rs.f[10] = (void *)reset_system;
+    for (int i = 0; i < 9; i++) con_out.f[i] = (void *)missing;
+    con_out.f[0] = (void *)in_reset;
+    con_out.f[1] = (void *)out_string;
+    con_out.f[6] = (void *)out_ok;
+    con_out.f[8] = (void *)out_cursor;
+    con_out.mode = &text_mode;
+    st.ci = &con_in;
+    st.co = &con_out;
+    st.rt = &rs;
+    st.bs = &bs;
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_alarm;
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGALRM, &sa, NULL);
+    t_start = now_us();
+    STATUS status = efi_main((void *)1, &st);
+    report(status);
+    /* the picture: before the mode was given back, else what is on the screen */
+    long lit_snap = 0, lit_now = 0;
+    for (size_t i = 0; snap && i < (size_t)snap_info.stride * snap_info.h; i++) lit_snap += (snap[i] & 0xFFFFFF) != 0;
+    for (size_t i = 0; i < (size_t)cur_info.stride * cur_info.h; i++) lit_now += (fb[i] & 0xFFFFFF) != 0;
+    if (status == 0 && gop_used) {
+        if (lit_snap > lit_now) check_picture(snap, &snap_info, ppm);
+        else check_picture(fb, &cur_info, ppm);
+    }
+    return failures ? 100 + failures : (int)status;
+}

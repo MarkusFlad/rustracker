@@ -220,6 +220,72 @@ jobs:
           name: dos
           path: dos-site
 
+  # The UEFI edition (uefi/): the DOS program on a 64-bit UEFI layer (BOOTX64.EFI). Checked by
+  # a Linux harness that plays the firmware (with an emulated HD Audio controller) and by
+  # booting it in QEMU with the OVMF firmware and an Intel HD Audio device; packed as a ZIP.
+  uefi:
+    name: UEFI (x86-64 build, harness, QEMU with OVMF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tools (nasm, lld, QEMU, OVMF, Pillow)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm lld zip qemu-system-x86 ovmf python3-pil
+      - name: Allow KVM (QEMU is much faster with it)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm || true
+      - name: Build (BOOTX64.EFI and the Linux harness)
+        run: |
+          uefi/build.sh harness
+          mkdir -p vol/EFI/BOOT uefi-site
+          cp uefi/out/BOOTX64.EFI uefi/out/NEON.MOD vol/EFI/BOOT/
+      - name: Harness without sound, every view by key (6 s)
+        run: |
+          uefi/out/harness vol -c 'x.efi /T6' -k '1000:v,2000:v,3000:v,4000:v,5000:3' -o uefi-site/harness-cube.ppm
+      - name: Harness with HD Audio, volume and pause (8 s)
+        # fails if a block of the stream plays twice without being refilled
+        run: |
+          uefi/out/harness vol -c 'x.efi /T8' -a -w uefi-site/harness.wav -k '2000:+,3000:-,4000: ,5000: '
+      - name: Harness with HD Audio, Blt only, slow firmware timer (30 ms)
+        run: |
+          uefi/out/harness vol -c 'x.efi /T4' -a -f 3 -t 30000
+      - name: Harness, benchmark with 1 s per scene
+        run: |
+          uefi/out/harness vol -c 'x.efi /B1' -a
+          cp vol/EFI/BOOT/BENCH.TXT uefi-site/harness-bench.txt
+      - name: QEMU with OVMF and HD Audio, 15 s
+        # not yet a gate: emulator and firmware quirks should not block the deployment
+        continue-on-error: true
+        run: uefi/qemu_test.sh 15 uefi/out/qemu
+      - name: QEMU without sound, 8 s
+        continue-on-error: true
+        run: uefi/qemu_test.sh 8 uefi/out/qemu-silent /N
+      - name: Pack (ZIP, screenshots, messages)
+        run: |
+          uefi/package.sh uefi-site
+          python3 - <<'PY'
+          import glob
+          from PIL import Image
+          Image.open('uefi-site/harness-cube.ppm').save('uefi-site/uefi-harness.png')
+          # the QEMU screenshot with the most colours: the program at work
+          shots = sorted(glob.glob('uefi/out/qemu/screen-*.png'))
+          if shots:
+              best = max(shots, key=lambda f: len(Image.open(f).convert('RGB').getcolors(1 << 24) or []))
+              Image.open(best).save('uefi-site/uefi-qemu.png')
+          PY
+          rm -f uefi-site/harness-cube.ppm uefi-site/harness.wav
+          cp uefi/out/qemu/serial-clean.txt uefi-site/uefi-qemu.txt || true
+          cp uefi/out/qemu-silent/serial-clean.txt uefi-site/uefi-qemu-silent.txt || true
+          cp uefi/out/rtrack.map uefi-site/uefi-rtrack.map.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uefi
+          path: uefi-site
+
   # Publishes the demo page to GitHub Pages on every push to the default branch: the tracker
   # page itself (index.html at the site root) with the modplayer.wasm built in the `wasm` job.
   # One-time setup: Settings -> Pages -> Source: "GitHub Actions".
@@ -227,7 +293,7 @@ jobs:
     name: Deploy to GitHub Pages
     # only for pushes to the repository's default branch (main or master)
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: [rust, wasm, songs, video, dos]
+    needs: [rust, wasm, songs, video, dos, uefi]
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -249,6 +315,11 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: dos
+          path: _site/dos
+      - name: The UEFI edition next to it
+        uses: actions/download-artifact@v4
+        with:
+          name: uefi
           path: _site/dos
       - uses: actions/upload-pages-artifact@v3
         with:

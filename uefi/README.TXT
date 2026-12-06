@@ -1,0 +1,65 @@
+RUSTRACKER for UEFI
+===================
+
+A MOD player with pattern display, oscilloscope, spectrum, Mandelbrot, cube,
+voxel, lake and demo scene views, written in Rust (without a standard library).
+The same program as RUSTRACKER for DOS, started by the firmware of today's PCs
+instead of DOS: 64-bit, with the firmware's graphics output, keyboard and
+files, and its own small driver for Intel HD Audio.
+
+Installation: copy the folder EFI onto a USB stick formatted with FAT32 (or
+FAT16). It holds EFI\BOOT\BOOTX64.EFI, the path a PC boots from a removable
+drive, and the song NEON.MOD. A stick with DOS on it can take it as well: the
+PC then starts DOS in legacy (CSM) mode and the Rustracker in UEFI mode.
+
+Start: in the PC's boot menu (often F8, F11 or F12 right after switching on)
+choose the entry "UEFI: <name of the stick>". Secure Boot must be switched off
+in the firmware setup (the program is not signed). Esc ends the program; after
+its messages a key returns to the firmware.
+
+Songs: without a name the program plays NEON.MOD next to BOOTX64.EFI (or in
+the root of the stick). Other songs: put them next to it and name one in the
+file RTRACK.CFG in the same folder, together with options, e.g.
+          /G SONGS\MYSONG.MOD
+From the UEFI shell the command line works as well:
+          fs0:\EFI\BOOT\BOOTX64.EFI /B MYSONG.MOD
+
+Options:  /B   benchmark: every view for 15 s, then a table of frames per
+               second on the screen and in BENCH.TXT, with where the time goes
+          /G   keep the firmware's screen mode (often the screen's own
+               resolution) and enlarge the picture as far as it fits;
+               otherwise the program takes the smallest mode of at least
+               640 x 400 (usually 640 x 480) and enlarges 320 x 200 twice
+          /N   no sound: the processor's time stamp counter runs the clock
+          /?   help
+
+Keys:     Esc        quit
+          Space      pause
+          S          stop (back to the start)
+          Left/Right previous/next position
+          Up/Down    volume (also + and -), on the codec's amplifier
+          V          next view
+          3          spectrum 2D/3D
+          P          colour palette (Mandelbrot, voxel)
+          R          voxels coarse/fine
+          F          view only (without bar and table)
+          B          benchmark (B again cancels, any key closes the table)
+
+Each run writes its messages to RTRACK.LOG next to the program, a benchmark
+also its table to BENCH.TXT.
+
+Requirements
+  * A PC with x86-64 UEFI firmware (most PCs since about 2012) and a screen
+    the firmware can show pictures on.
+  * For sound: Intel HD Audio with an analog output (line out, headphones or
+    speakers), 44.1 or 48 kHz. Without it the program plays silently.
+  * Secure Boot off.
+
+The project's CI runs it in QEMU with the OVMF firmware and an emulated HD
+Audio controller, and with a test program on Linux that plays the firmware.
+
+For automatic tests (in RTRACK.CFG or on the command line): /T10 quits after
+10 seconds of playback, /B3 runs the benchmark with 3 seconds per view and
+then quits, /O switches the PC off at the end.
+
+Source code: https://github.com/MarkusFlad/rustracker

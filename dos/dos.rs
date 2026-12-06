@@ -17,8 +17,6 @@
 use crate::api::*;
 use crate::gfx::TextBuf;
 use crate::math::round_i32;
-use crate::vis::ACT_BENCH;
-use crate::vis_bench::{BENCH_N, SC_CUBE, SC_NAMES};
 
 extern "C" {
     fn inb(port: u32) -> u32;
@@ -40,12 +38,12 @@ extern "C" {
 #[path = "hda.rs"]
 mod hda;
 use hda::*;
+#[path = "play.rs"]
+pub(crate) mod play;
+use play::*;
 
-/// Frames per Sound Blaster block (half the DMA buffer) = one renderer slot.
-const BLOCK: u32 = 1024;
-/// Screen size of mode 13h.
-const SW: i32 = 320;
-const SH: i32 = 200;
+/// Blocks in the HD Audio stream's buffer: two halves, as with the Sound Blaster.
+const HDA_BLOCKS: u32 = 2;
 
 /// What RTRACK.COM hands over (physical addresses).
 #[repr(C)]
@@ -81,17 +79,12 @@ pub struct BootInfo {
     pub bench_len: u32,
 }
 
-/// Sound Blaster settings and state.
+/// Sound Blaster settings (rate, format and buffer are in [`OUT`]).
 struct Sb {
     port: u32,
     irq: u32,
     dma8: u32,
     dma16: u32,
-    sixteen: bool,
-    rate: u32,
-    /// Start of the DMA buffer (physical) and bytes per half.
-    buf: u32,
-    half_bytes: u32,
 }
 
 static mut BASE: u32 = 0;
@@ -100,69 +93,23 @@ static mut SB: Sb = Sb {
     irq: 5,
     dma8: 1,
     dma16: 5,
-    sixteen: false,
-    rate: 22050,
-    buf: 0,
-    half_bytes: 0,
 };
 static mut LOG_P: u32 = 0;
 static mut LOG_LEN: u32 = 0;
 static mut LOG_N: u32 = 0;
 
-// shared between the interrupt and the main loop
-static mut N_IRQ: u32 = 0; // halves played
-static mut NEXT_HALF: u32 = 0; // the half the next interrupt refills
-static mut MIXED: u32 = 0; // blocks mixed so far
-static mut PAUSED: u32 = 0;
-static mut PEND_READY: u32 = 0;
-static mut PENDING: [f32; 10 * 1024] = [0.0; 10 * 1024];
-static mut PEND_META: [u32; 7] = [0; 7]; // order, row, pattern, speed, tempo, nch, t (ms)
-static mut LAST_T: f64 = 0.0;
-static mut QUIT_MS: f64 = 0.0; // > 0: quit at this playback time
-static mut BENCH_SECS: f64 = 0.0; // > 0: start the benchmark with this time per scene
-static mut BENCH_QUIT: bool = false; // quit when the benchmark has finished (RTRACK=B<n>)
 static mut HIGH_RATE: bool = false; // /H: the Sound Blaster 16 at 44.1 kHz instead of 22.05 kHz
 static mut MODEX: bool = false; // /X: mode X with three pages instead of mode 13h
-static mut SILENT: bool = false; // no Sound Blaster (or /N): timer 0 drives the clock
 static mut PIT_DIV: u32 = 0; // without sound: divisor of timer 0 for one block
-static mut VOLUME: u32 = VOL_MAX; // volume step, 0 (silent) ..= VOL_MAX
 static mut MIXER: u32 = MIX_NONE; // how the volume is set
 static mut MIXER_SAVED: [u32; 2] = [0; 2]; // the mixer's master volume before the program
-static mut VOL_GAIN: i32 = 1024; // without a mixer: gain of the output in 1/1024
-                                // mode X: the page drawn next (0..2), and when the last two pages were put on screen (ms)
+static mut E0: bool = false; // the keyboard sent the prefix of an extended key
+                             // mode X: the page drawn next (0..2), and when the last two pages were put on screen (ms)
 static mut PAGE: u32 = 0;
 static mut T_FLIP1: f64 = -1000.0;
 static mut T_FLIP2: f64 = -1000.0;
-static mut SPEC_TURN: u32 = 0;
-// watchdog: frames finished by the main loop, and its state in the interrupt
-static mut FRAMES_DONE: u32 = 0;
-static mut WD_FRAME: u32 = 0;
-static mut WD_IRQ: u32 = 0;
-static mut SPEC_PTR: usize = 0;
-
-// benchmark details: CPU clock cycles per stage of a frame, summed per scene (`bench_detail`)
-static mut HAS_TSC: bool = false;
-/// Cycles spent in the Sound Blaster interrupt (wraps around; only differences count).
-static mut IRQ_CYC: u32 = 0;
-const BD_IN: usize = 0; // audio data into the renderer, FFT
-const BD_DRAW: usize = 1; // the Rust renderer
-const BD_PAL: usize = 2; // palette and conversion to palette indices
-const BD_VGA: usize = 3; // DAC and copy into video memory
-const BD_SND: usize = 4; // in the sound interrupt during the frame
-const BD_ALL: usize = 5; // the whole frame
-const BD_QMS: usize = 6; // ms the frame would take when waiting for the retrace
-const BD_FR: usize = 7; // frames
-const BD_CUBE: usize = 8; // cube only: textures, Mandelbrot face, filling (3 slots)
-const BD_K: usize = 11;
-/// Cycles of the cube's parts in the current frame (textures, Mandelbrot face, filling),
-/// added by the renderer (vis_cube.rs) and collected with the benchmark details.
-pub(crate) static mut CUBE_T: [f64; 3] = [0.0; 3];
-static mut BD: [f64; BENCH_N * BD_K] = [0.0; BENCH_N * BD_K];
-static mut BD_STATE: u32 = 0; // benchmark state seen last
-static mut BD_C0: f64 = 0.0; // cycles and playback time at the start, for the clock rate
-static mut BD_MS0: f64 = 0.0;
-static mut BD_MHZ: f64 = 0.0;
-static mut BD_READY: bool = false;
+/// HD Audio's memory: CORB, RIRB, descriptor list, sample buffer, position buffer.
+static mut HDA_MEM: [u32; (HDA_MEM_BYTES / 4) as usize] = [0; (HDA_MEM_BYTES / 4) as usize];
 
 // picture: an adaptive 256-colour palette over the colours of RGB555 (see `update_palette`)
 static mut BACK: [u8; 64000] = [0; 64000];
@@ -202,38 +149,6 @@ fn log_byte(b: u32) {
             LOG_N += 1;
             *((phys(LOG_P) + LOG_N as usize) as *mut u8) = 0;
         }
-    }
-}
-
-fn log<const N: usize>(s: &[u8; N]) {
-    let mut i = 0;
-    while i < N {
-        log_byte(s[i] as u32);
-        i += 1;
-    }
-}
-
-fn log_hex(v: u32, digits: u32) {
-    let mut i = digits;
-    while i > 0 {
-        i -= 1;
-        let d = (v >> (i * 4)) & 15;
-        log_byte(if d < 10 { 48 + d } else { 55 + d });
-    }
-}
-
-fn log_dec(v: u32) {
-    let mut d = [0u32; 10];
-    let mut n = 0;
-    let mut x = v;
-    while n == 0 || x > 0 {
-        d[n] = x % 10;
-        x /= 10;
-        n += 1;
-    }
-    while n > 0 {
-        n -= 1;
-        log_byte(48 + d[n]);
     }
 }
 
@@ -310,22 +225,22 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         if SILENT || HDA {
             // mixed as for a Sound Blaster 16 (without sound into a buffer that nobody
             // plays); the timer's interrupt takes the place of the card's
-            SB.sixteen = true;
+            OUT.sixteen = true;
             SB.irq = 0;
         } else {
-            SB.sixteen = ver >= 0x400;
-            if SB.sixteen {
+            OUT.sixteen = ver >= 0x400;
+            if OUT.sixteen {
                 sb16_config();
             }
             volume_init(ver);
         }
         // 22.05 kHz unless /H: mixing at 44.1 kHz took over 40 % of a Pentium 133, and the
         // samples of a MOD file rarely go above 16 kHz anyway
-        SB.rate = if HDA {
+        OUT.rate = if HDA {
             hda_buffer().0 // HD Audio codecs start at 44.1 kHz
-        } else if SB.sixteen && HIGH_RATE {
+        } else if OUT.sixteen && HIGH_RATE {
             44100
-        } else if SB.sixteen {
+        } else if OUT.sixteen {
             22050
         } else {
             1_000_000 / (256 - (256 - 1_000_000 / 22050))
@@ -333,7 +248,7 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         let n = mp_load_ptr(
             phys(bi.mod_phys) as *const u8,
             bi.mod_len as usize,
-            SB.rate as f32,
+            OUT.rate as f32,
         );
         if n <= 0 {
             log(b"Could not read the MOD file.\r\n");
@@ -345,20 +260,20 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
         }
         if HDA {
             let (_, buf, half) = hda_buffer();
-            SB.buf = buf;
-            SB.half_bytes = half;
-            PIT_DIV = pit_divisor(SB.rate) / POLLS;
+            OUT.buf = buf;
+            OUT.block_bytes = half;
+            PIT_DIV = pit_divisor(OUT.rate) / POLLS;
             log(b"HD Audio, timer 0 polls the stream ");
             log_dec(POLLS);
             log(b" times per block, ");
         } else if SILENT {
-            PIT_DIV = pit_divisor(SB.rate);
+            PIT_DIV = pit_divisor(OUT.rate);
             log(b"No sound: timer 0 runs the clock (IRQ 0, divisor ");
             log_dec(PIT_DIV);
             log(b"), ");
         } else {
             log(b"Sound Blaster ");
-            if SB.sixteen {
+            if OUT.sixteen {
                 log(b"16");
             } else {
                 log(b"Pro");
@@ -368,16 +283,16 @@ pub extern "C" fn rust_main(base: u32, info_phys: u32) -> u32 {
             log(b", IRQ ");
             log_dec(SB.irq);
             log(b", DMA ");
-            log_dec(if SB.sixteen { SB.dma16 } else { SB.dma8 });
+            log_dec(if OUT.sixteen { SB.dma16 } else { SB.dma8 });
             log(b", DSP ");
             log_dec(ver >> 8);
             log(b".");
             log_dec(ver & 255);
             log(b", ");
         }
-        log_dec(SB.rate);
+        log_dec(OUT.rate);
         log(b" Hz, buffer at ");
-        log_hex(SB.buf, 8);
+        log_hex(OUT.buf, 8);
         log(b"\r\n");
         vis_event(2);
         vis_set_playing(1);
@@ -453,12 +368,12 @@ pub extern "C" fn rust_irq(irq: u32) -> u32 {
         if irq == SB.irq {
             if HDA {
                 // the timer polls: has the stream left the half it was playing?
-                if hda_half_done(NEXT_HALF) {
+                if hda_block_left(NEXT_BLOCK) {
                     hang = block_done();
                 }
             } else {
                 if !SILENT {
-                    inb(SB.port + if SB.sixteen { 0x0F } else { 0x0E }); // acknowledge at the DSP
+                    inb(SB.port + if OUT.sixteen { 0x0F } else { 0x0E }); // acknowledge at the DSP
                 }
                 hang = block_done();
             }
@@ -476,284 +391,22 @@ pub extern "C" fn rust_irq(irq: u32) -> u32 {
     }
 }
 
-/// A half of the buffer has been played: mix the next block into it. Returns true if the
-/// watchdog fires.
-unsafe fn block_done() -> bool {
-    let h = NEXT_HALF;
-    if HAS_TSC {
-        let t = rt_tsc();
-        fill_half(h);
-        let d = (rt_tsc() - t) as u32;
-        poke32(&raw mut IRQ_CYC, peek32(&raw const IRQ_CYC) + d);
-    } else {
-        fill_half(h);
-    }
-    NEXT_HALF = h ^ 1;
-    N_IRQ += 1;
-    watchdog()
-}
+// ------------------------------------------------------------------ for dos/play.rs
 
-/// Watchdog: true when the main loop has not finished a frame for 30 seconds of playback
-/// (the slowest views need a few seconds per frame on a Pentium 133).
-unsafe fn watchdog() -> bool {
-    let f = FRAMES_DONE;
-    if f != WD_FRAME {
-        WD_FRAME = f;
-        WD_IRQ = N_IRQ;
-        return false;
-    }
-    (N_IRQ - WD_IRQ) as f64 * BLOCK as f64 > 30.0 * SB.rate as f64
-}
-
-// ------------------------------------------------------------------ main loop
-
-/// Keyboard, renderer slots and frames until Escape.
-/// Returns false if the Sound Blaster never sent an interrupt.
-unsafe fn main_loop() -> bool {
-    let mut e0 = false;
-    let mut first = true;
-    let mut frame = 0u32;
-    let mut waited = 0u32; // frames that waited for the vertical retrace
-    let t_start = tsc();
-    loop {
-        let c0 = tsc();
-        let ms0 = audio_ms();
-        let irq0 = peek32(&raw const IRQ_CYC);
-        let k = read_key();
-        if k >= 0 {
-            let code = k as u32;
-            if code == 0xE0 {
-                e0 = true;
-                continue;
-            }
-            let ext = e0;
-            e0 = false;
-            if code & 0x80 == 0 && handle_key(code, ext) {
-                return true;
-            }
-        }
-        let c1 = tsc();
-        if peek32(&raw const PEND_READY) != 0 {
-            commit_pending();
-        }
-        let c2 = tsc();
-        let now = audio_ms();
-        if QUIT_MS > 0.0 && now >= QUIT_MS {
-            return true;
-        }
-        let bench = vis_bench_state();
-        if bench == 2 && BENCH_QUIT {
-            return true;
-        }
-        // after 100 frames without a single interrupt, interrupt or DMA channel of the card
-        // are not what we use. A frame normally waits for a vertical retrace (1/70 s); the
-        // benchmark does not, and a fast PC draws 100 frames before the first block is
-        // over, so there it also takes 10^9 clock cycles (7 s at 133 MHz, 0.3 s at 3.5 GHz)
-        if frame >= 100
-            && peek32(&raw const N_IRQ) == 0
-            && (waited >= 100 || !HAS_TSC || tsc() - t_start > 1e9)
-        {
-            return false;
-        }
-        let fb = vis_frame(now, SW, SH, 0.5) as usize;
-        let c3 = tsc();
-        if first {
-            vis_set_fine(0); // coarse voxels (the renderer sets its defaults on the first frame)
-            first = false;
-        }
-        // after a palette change, or on the first frame, everything is converted and copied
-        let mut all = frame == 0;
-        if frame % PALETTE_EVERY == 0 && update_palette(fb) {
-            all = true;
-        }
-        frame += 1;
-        convert_changed(fb, all);
-        let c4 = tsc();
-        let c5;
-        if !MODEX {
-            if bench != 1 {
-                wait_retrace(); // the benchmark measures without waiting for the retrace (70 Hz)
-                waited += 1;
-            }
-            c5 = tsc();
-            write_dac();
-            show_changed(all);
-        } else {
-            c5 = tsc();
-            show_page();
-        }
-        let c6 = tsc();
-        poke32(&raw mut FRAMES_DONE, frame);
-        let ms1 = audio_ms();
-        let snd = (peek32(&raw const IRQ_CYC) - irq0) as f64;
-        bench_detail(
-            c2 - c1,
-            c3 - c2,
-            c4 - c3,
-            c6 - c5,
-            c6 - c0,
-            snd,
-            ms1 - ms0,
-            ms1,
-        );
-    }
-}
-
-/// CPU clock cycles since reset, or 0 without a time stamp counter.
-pub(crate) unsafe fn tsc() -> f64 {
-    if HAS_TSC {
-        rt_tsc()
-    } else {
-        0.0
-    }
-}
-
-/// Adds the stages of one frame (in cycles; `ms` the whole frame in ms of playback time) to
-/// the benchmark details of the scene being measured; notices start and end of the
-/// benchmark (`now` = playback time in ms) to work out the clock rate.
-#[allow(clippy::too_many_arguments)]
-unsafe fn bench_detail(
-    t_in: f64,
-    t_draw: f64,
-    t_pal: f64,
-    t_vga: f64,
-    t_all: f64,
-    snd: f64,
-    ms: f64,
-    now: f64,
-) {
-    let st = vis_bench_state();
-    if st == 1 && BD_STATE != 1 {
-        let mut i = 0;
-        while i < BENCH_N * BD_K {
-            BD[i] = 0.0;
-            i += 1;
-        }
-        BD_READY = false;
-        BD_C0 = tsc();
-        BD_MS0 = now;
-    } else if st == 2 && BD_STATE == 1 {
-        let span = now - BD_MS0;
-        BD_MHZ = if span > 0.0 {
-            (tsc() - BD_C0) / (span * 1000.0)
-        } else {
-            0.0
-        };
-        BD_READY = true;
-    }
-    BD_STATE = st;
-    let cube: [f64; 3] = [CUBE_T[0], CUBE_T[1], CUBE_T[2]];
-    CUBE_T = [0.0; 3];
-    let scene = vis_bench_measuring();
-    if scene < 0 || !HAS_TSC {
-        return;
-    }
-    let b = scene as usize * BD_K;
+/// Waits about `us` microseconds for dos/hda.rs (a read of port 80h takes about one on PC
+/// hardware).
+unsafe fn udelay(us: u32) {
     let mut i = 0;
-    while i < 3 {
-        BD[b + BD_CUBE + i] += cube[i];
-        i += 1;
-    }
-    BD[b + BD_IN] += t_in;
-    BD[b + BD_DRAW] += t_draw;
-    BD[b + BD_PAL] += t_pal;
-    BD[b + BD_VGA] += t_vga;
-    BD[b + BD_SND] += snd;
-    BD[b + BD_ALL] += t_all;
-    // waiting for the retrace rounds every frame up to whole refreshes of 1/70 s
-    let period = 1000.0 / 70.086;
-    let n = (ms / period) as u32;
-    let n = if (n as f64) * period < ms { n + 1 } else { n };
-    BD[b + BD_QMS] += (if n < 1 { 1 } else { n }) as f64 * period;
-    BD[b + BD_FR] += 1.0;
-}
-
-/// Appends the table of the benchmark details to the messages.
-unsafe fn log_details() {
-    if !BD_READY {
-        return;
-    }
-    log(b"\r\n");
-    if !HAS_TSC || BD_MHZ <= 0.0 {
-        log(b"No time stamp counter (386/486): no details per stage.\r\n");
-        return;
-    }
-    let mut t = TextBuf::new();
-    t.s(b"DOS DETAILS  CPU ");
-    t.num((BD_MHZ + 0.5) as u32, 1, 48);
-    t.s(b" MHZ  MS PER FRAME");
-    log_text(&t);
-    log(b"SCENE           IN  DRAW   PAL   VGA  SND%  70HZ\r\n");
-    let k = BD_MHZ * 1000.0; // cycles per ms
-    let mut s = 0;
-    while s < BENCH_N {
-        t.clear();
-        let mut c = 0;
-        while c < 12 {
-            t.ch(SC_NAMES[s * 12 + c]);
-            c += 1;
-        }
-        let b = s * BD_K;
-        let fr = BD[b + BD_FR];
-        if fr > 0.0 {
-            field(&mut t, BD[b + BD_IN] / fr / k);
-            field(&mut t, BD[b + BD_DRAW] / fr / k);
-            field(&mut t, BD[b + BD_PAL] / fr / k);
-            field(&mut t, BD[b + BD_VGA] / fr / k);
-            field(&mut t, BD[b + BD_SND] * 100.0 / BD[b + BD_ALL]);
-            field(&mut t, fr * 1000.0 / BD[b + BD_QMS]);
-        } else {
-            t.s(b"     -     -     -     -     -     -");
-        }
-        log_text(&t);
-        s += 1;
-    }
-    // the cube's DRAW in its parts
-    let b = SC_CUBE * BD_K;
-    let fr = BD[b + BD_FR];
-    if fr > 0.0 && BD[b + BD_CUBE + 2] > 0.0 {
-        t.clear();
-        t.s(b"CUBE DRAW: FACES");
-        field(&mut t, BD[b + BD_CUBE] / fr / k);
-        t.s(b"  MANDELBROT");
-        field(&mut t, BD[b + BD_CUBE + 1] / fr / k);
-        t.s(b"  FILL");
-        field(&mut t, BD[b + BD_CUBE + 2] / fr / k);
-        log_text(&t);
-    }
-    log(b"IN: audio data and FFT, DRAW: Rust renderer, PAL: palette and\r\n");
-    log(b"conversion, VGA: copy to video memory (interrupts included in all four),\r\n");
-    log(b"SND%: time in the sound interrupt, 70HZ: frames per second when waiting\r\n");
-    log(b"for the vertical retrace as in normal play (mode X with /X does not wait).\r\n");
-    log(b"CUBE DRAW: the cube's DRAW split into the face textures, the Mandelbrot\r\n");
-    log(b"face (computing and copying) and filling the cube on the screen.\r\n");
-}
-
-/// Appends `v` with one decimal, right-aligned in 6 characters.
-fn field(t: &mut TextBuf, v: f64) {
-    let mut f = TextBuf::new();
-    f.dec1(v);
-    let mut n = f.n;
-    while n < 6 {
-        t.ch(32);
-        n += 1;
-    }
-    let mut i = 0;
-    while i < f.n {
-        t.ch(f.b[i]);
+    while i < us {
+        inb(0x80);
         i += 1;
     }
 }
 
-/// Appends a line of text plus CR LF to the messages.
-fn log_text(t: &TextBuf) {
-    let mut i = 0;
-    while i < t.n {
-        log_byte(t.b[i] as u32);
-        i += 1;
-    }
-    log_byte(13);
-    log_byte(10);
+/// Memory for dos/hda.rs (physical address); the image lies below 4 GB.
+unsafe fn hda_memory(bytes: u32) -> u32 {
+    let _ = bytes; // HDA_MEM holds HDA_MEM_BYTES
+    BASE + (&raw mut HDA_MEM) as u32
 }
 
 /// A scan code from the keyboard controller, or -1.
@@ -769,262 +422,104 @@ unsafe fn read_key() -> i32 {
     code
 }
 
-/// Carries out a key (set-1 make code); true for Escape.
-unsafe fn handle_key(code: u32, ext: bool) -> bool {
-    if code == 0x01 {
-        return true;
+/// The next key pressed (set-1 make code, plus [`KEY_EXT`] after the prefix E0h), or -1.
+/// Key releases are skipped.
+unsafe fn next_key() -> i32 {
+    let mut k = read_key();
+    while k == 0xE0 {
+        E0 = true;
+        k = read_key();
     }
-    if vis_bench_state() == 2 {
-        vis_bench_stop(); // any key closes the benchmark result
-        return false;
+    if k < 0 {
+        return -1;
     }
-    if code == 0x30 {
-        // b: start the benchmark from the beginning of the song, or cancel it
-        if vis_key(98) == ACT_BENCH {
-            irq_disable();
-            mp_set_position(0);
-            irq_enable();
-            poke32(&raw mut PAUSED, 0);
-            vis_set_playing(1);
-            vis_event(2);
-            vis_set_fine(0); // voxels always coarse, as at the start (R may have changed it)
-        }
-        return false;
+    let ext = E0;
+    E0 = false;
+    if k & 0x80 != 0 {
+        return -1;
     }
-    if ext && (code == 0x4D || code == 0x4B) {
-        irq_disable();
-        let o = mp_order();
-        let n = mp_song_length();
-        let next = if code == 0x4D {
-            if o + 1 < n {
-                o + 1
-            } else {
-                0
-            }
-        } else if o > 0 {
-            o - 1
-        } else {
-            0
-        };
-        mp_set_position(next);
-        irq_enable();
-        vis_event(2);
-        return false;
-    }
-    // volume: arrow keys up/down, + and - on the keypad, and the + and - keys of the main
-    // keyboard on US layouts (= and -) and German layouts (+ and -)
-    if !SILENT && (code == 0x48 || code == 0x4E || code == 0x0D || (code == 0x1B && !ext)) {
-        volume_step(true);
-        return false;
-    }
-    if !SILENT && (code == 0x50 || code == 0x4A || code == 0x0C || (code == 0x35 && !ext)) {
-        volume_step(false);
-        return false;
-    }
-    if code == 0x39 {
-        let p = peek32(&raw const PAUSED) ^ 1;
-        poke32(&raw mut PAUSED, p);
-        vis_set_playing(if p != 0 { 0 } else { 1 });
-    } else if code == 0x1F {
-        poke32(&raw mut PAUSED, 1);
-        irq_disable();
-        mp_set_position(0);
-        irq_enable();
-        vis_set_playing(0);
-        vis_event(2);
-    } else if code == 0x2F {
-        vis_key(118); // v: next view
-    } else if code == 0x04 {
-        vis_key(51); // 3: spectrum 2D/3D
-    } else if code == 0x19 {
-        vis_key(112); // p: palette
-    } else if code == 0x13 {
-        vis_key(114); // r: voxels coarse/fine
-    } else if code == 0x21 {
-        vis_key(102); // f: view only (no bar and panel)
-    }
-    false
-}
-
-/// Copies the block captured in the interrupt into a renderer slot.
-unsafe fn commit_pending() {
-    irq_disable();
-    let nch = PEND_META[5] as usize;
-    let slot = vis_slot_ptr() as usize;
-    let mut i = 0;
-    while i < (nch + 2) * 1024 {
-        *((slot + i * 4) as *mut f32) = PENDING[i];
-        i += 1;
-    }
-    let mut meta = [0u32; 7];
-    i = 0;
-    while i < 7 {
-        meta[i] = PEND_META[i];
-        i += 1;
-    }
-    poke32(&raw mut PEND_READY, 0);
-    irq_enable();
-    // the FFT costs a lot on a Pentium: only for the views that show the spectrum
-    // (spectrum, cube, lake), and there a new one every other slot; the others get silence
-    let off = vis_spec_offset() as usize;
-    let view = vis_current_view();
-    if view == 2 || view == 3 || view == 5 {
-        SPEC_TURN = SPEC_TURN ^ 1;
-        // 4096 points at 44.1 kHz; at 22 kHz 2048 points cover the same 93 ms with the same
-        // 10.8 Hz per bin for less than half the work. The renderer expects the bins of a
-        // 4096-point transform: the 1025 bins are spread over them, interpolated.
-        let big = SB.rate > 30000;
-        if SPEC_TURN != 0 || SPEC_PTR == 0 {
-            SPEC_PTR = mp_spectrum(if big { 4096 } else { 2048 }) as usize;
-        }
-        let sp = SPEC_PTR;
-        i = 0;
-        while i < 2049 {
-            let v = if big {
-                *((sp + i * 4) as *const f32)
-            } else if i & 1 == 0 {
-                *((sp + i * 2) as *const f32)
-            } else {
-                let j = i / 2;
-                (*((sp + j * 4) as *const f32) + *((sp + j * 4 + 4) as *const f32)) * 0.5
-            };
-            *((slot + (off + i) * 4) as *mut f32) = v;
-            i += 1;
-        }
+    if ext {
+        k + KEY_EXT
     } else {
-        i = 0;
-        while i < 2049 {
-            *((slot + (off + i) * 4) as *mut f32) = 0.0;
-            i += 1;
-        }
+        k
     }
-    vis_commit(
-        meta[6] as f64,
-        meta[0],
-        meta[1],
-        meta[2],
-        meta[3],
-        meta[4],
-        meta[5],
-        SB.rate as f64,
-    );
 }
 
-/// Time of the audio being heard (ms since the start of playback), from the number of
-/// halves played and the DMA position; never runs backwards.
-unsafe fn audio_ms() -> f64 {
-    let mut n = peek32(&raw const N_IRQ);
-    let pos = if HDA {
-        // the stream position, read together with the block count (the poll may come in
-        // between); a half it has left but the poll has not seen yet counts too
-        let mut h;
-        let mut p;
-        loop {
-            h = peek32(&raw const NEXT_HALF);
-            p = hda_position();
-            let m = peek32(&raw const N_IRQ);
-            if m == n {
-                break;
-            }
-            n = m;
+/// Puts frame `fb` (frame number `frame`) on the screen: adaptive palette and conversion to
+/// palette indices, then the vertical retrace (except in the benchmark, `bench` = 1) and
+/// the copy into video memory, or the next page in mode X.
+unsafe fn present(fb: usize, frame: u32, bench: u32) -> (f64, f64, bool) {
+    // after a palette change, or on the first frame, everything is converted and copied
+    let mut all = frame == 0;
+    if frame % PALETTE_EVERY == 0 && update_palette(fb) {
+        all = true;
+    }
+    convert_changed(fb, all);
+    let c4 = tsc();
+    let c5;
+    let mut waited = false;
+    if !MODEX {
+        if bench != 1 {
+            wait_retrace(); // the benchmark measures without waiting for the retrace (70 Hz)
+            waited = true;
         }
-        let frames = (p / 4) % BLOCK;
-        if p / (BLOCK * 4) != h {
-            BLOCK + frames
-        } else {
-            frames
-        }
-    } else if SILENT {
+        c5 = tsc();
+        write_dac();
+        show_changed(all);
+    } else {
+        c5 = tsc();
+        show_page();
+    }
+    (c4, c5, waited)
+}
+
+/// Frames of the current block played: from timer 0 without sound, else from the DMA
+/// controller.
+unsafe fn block_position() -> u32 {
+    if SILENT {
         pit_position()
     } else {
         dma_position() % BLOCK
-    };
-    let t = (n * BLOCK + pos) as f64 * 1000.0 / SB.rate as f64;
-    if t > LAST_T {
-        LAST_T = t;
     }
-    LAST_T
 }
 
-// ------------------------------------------------------------------ sound
-
-/// Mixes the next block into half `h` of the DMA buffer and captures it for the renderer.
-unsafe fn fill_half(h: u32) {
-    let dst = phys(SB.buf + h * SB.half_bytes);
-    if peek32(&raw const PAUSED) != 0 {
-        let fill = if SB.sixteen { 0 } else { 0x80 };
-        let mut i = 0;
-        while i < SB.half_bytes as usize {
-            *((dst + i) as *mut u8) = fill;
-            i += 1;
-        }
-        return;
-    }
-    let mix = mp_render_int(BLOCK as usize) as usize;
-    let g = VOL_GAIN;
-    let mut i = 0;
-    while i < BLOCK as usize {
-        let mut l = *((mix + i * 8) as *const i32);
-        let mut r = *((mix + i * 8 + 4) as *const i32);
-        if g != 1024 {
-            l = soft_volume(l, g);
-            r = soft_volume(r, g);
-        }
-        if SB.sixteen {
-            *((dst + i * 4) as *mut i16) = clamp16(l) as i16;
-            *((dst + i * 4 + 2) as *mut i16) = clamp16(r) as i16;
-        } else {
-            *((dst + i) as *mut u8) = ((clamp16((l + r) >> 1) >> 8) + 128) as u8;
-        }
-        i += 1;
-    }
-    capture(mix);
-    MIXED += 1;
-}
-
-/// `v` limited to the range of a 16-bit sample.
-fn clamp16(v: i32) -> i32 {
-    if v > 32767 {
-        32767
-    } else if v < -32768 {
-        -32768
+/// The SB Pro mixer has eight levels: there one volume key is two of our steps.
+unsafe fn volume_stride() -> u32 {
+    if MIXER == MIX_PRO {
+        2
     } else {
-        v
+        1
     }
 }
 
-/// `v` (a mixed sample) times `g`/1024: the volume of cards without a mixer. A sample of
-/// up to 32 channels at full level (about 2^20) times 1024 still fits into 32 bits.
-fn soft_volume(v: i32, g: i32) -> i32 {
-    (v * g) >> 10
+/// Sets volume step `v` on the card's mixer or the codec's amplifier; false without either.
+unsafe fn volume_hw(v: u32) -> bool {
+    if MIXER == MIX_SB16 {
+        let lvl = if v == 0 { 0 } else { 2 * v + 1 };
+        mixer_write(0x30, lvl << 3);
+        mixer_write(0x31, lvl << 3);
+        true
+    } else if MIXER == MIX_PRO {
+        mixer_write(0x22, (v << 4) | v);
+        true
+    } else {
+        MIXER == MIX_HDA && hda_volume(v, VOL_MAX)
+    }
 }
 
-/// The block's channel scopes and master signal (like a worklet message).
-unsafe fn capture(mix: usize) {
-    let nch = mp_num_channels() as usize;
-    let n = if nch > 8 { 8 } else { nch };
-    let ch = mp_channels_ptr() as usize;
-    let mut i = 0;
-    while i < n * 1024 {
-        PENDING[i] = *((ch + i * 4) as *const f32);
-        i += 1;
-    }
-    i = 0;
-    while i < 1024 {
-        PENDING[n * 1024 + i] = *((mix + i * 8) as *const i32) as f32 * (1.0 / 32768.0);
-        PENDING[(n + 1) * 1024 + i] = *((mix + i * 8 + 4) as *const i32) as f32 * (1.0 / 32768.0);
-        i += 1;
-    }
-    PEND_META = [
-        mp_order(),
-        mp_row(),
-        mp_pattern(),
-        mp_speed(),
-        mp_tempo(),
-        n as u32,
-        (MIXED as f64 * BLOCK as f64 * 1000.0 / SB.rate as f64) as u32,
-    ];
-    poke32(&raw mut PEND_READY, 1);
+/// Start of the title line of the benchmark details.
+fn details_title(t: &mut TextBuf) {
+    t.s(b"DOS DETAILS");
+}
+
+/// What the columns of the benchmark details mean.
+fn details_legend() {
+    log(b"IN: audio data and FFT, DRAW: Rust renderer, PAL: palette and\r\n");
+    log(b"conversion, VGA: copy to video memory (interrupts included in all four),\r\n");
+    log(b"SND%: time in the sound interrupt, 70HZ: frames per second when waiting\r\n");
+    log(b"for the vertical retrace as in normal play (mode X with /X does not wait).\r\n");
+    log(b"CUBE DRAW: the cube's DRAW split into the face textures, the Mandelbrot\r\n");
+    log(b"face (computing and copying) and filling the cube on the screen.\r\n");
 }
 
 /// SB16: the card's own IRQ and DMA settings (mixer registers 80h and 81h) take precedence
@@ -1083,7 +578,7 @@ unsafe fn sb16_config() {
     if dma16 == 0 {
         if dma_bits & 0x0B != 0 {
             log(b"No 16-bit DMA channel set: 8-bit mono like a Sound Blaster Pro\r\n");
-            SB.sixteen = false;
+            OUT.sixteen = false;
         }
     } else if dma16 != SB.dma16 {
         log(b"The card uses 16-bit DMA ");
@@ -1097,8 +592,6 @@ unsafe fn sb16_config() {
 
 // ------------------------------------------------------------------ volume
 
-/// Steps of the volume above silence, 4 dB apart (60 dB in all).
-const VOL_MAX: u32 = 15;
 /// No mixer (Sound Blaster 2.0): the volume scales the samples.
 const MIX_NONE: u32 = 0;
 /// Sound Blaster Pro mixer (CT1345) and compatibles: master volume in register 22h, left in
@@ -1109,12 +602,8 @@ const MIX_PRO: u32 = 1;
 const MIX_SB16: u32 = 2;
 /// HD Audio (dos/hda.rs): the output amplifier on the codec's path.
 const MIX_HDA: u32 = 3;
-/// Volume step at the start with HD Audio (-12 dB: line outs are loud at 0 dB).
-const VOL_HDA: u32 = 12;
 /// Timer interrupts per block with HD Audio (each looks at the stream position).
 const POLLS: u32 = 4;
-/// Gain of each step without a mixer, in 1/1024 (4 dB steps, step 0 silent).
-const VOL_GAINS: [i32; 16] = [0, 2, 3, 4, 6, 10, 16, 26, 41, 65, 102, 162, 257, 408, 646, 1024];
 
 unsafe fn mixer_read(reg: u32) -> u32 {
     outb(SB.port + 4, reg);
@@ -1167,36 +656,6 @@ unsafe fn volume_init(ver: u32) {
     }
 }
 
-/// One step louder (`up`) or quieter. The SB Pro mixer has eight levels, so there a step
-/// is two of ours; the new volume is shown on the screen for a moment.
-unsafe fn volume_step(up: bool) {
-    let step = if MIXER == MIX_PRO { 2 } else { 1 };
-    let v = if up {
-        if VOLUME + step > VOL_MAX {
-            VOL_MAX
-        } else {
-            VOLUME + step
-        }
-    } else if VOLUME < step {
-        0
-    } else {
-        VOLUME - step
-    };
-    VOLUME = v;
-    if MIXER == MIX_SB16 {
-        let lvl = if v == 0 { 0 } else { 2 * v + 1 };
-        mixer_write(0x30, lvl << 3);
-        mixer_write(0x31, lvl << 3);
-    } else if MIXER == MIX_PRO {
-        mixer_write(0x22, (v << 4) | v);
-    } else if MIXER == MIX_HDA && hda_volume(v, VOL_MAX) {
-        // the codec's amplifier
-    } else {
-        poke32((&raw mut VOL_GAIN) as *mut u32, VOL_GAINS[v as usize] as u32);
-    }
-    vis_volume(v, VOL_MAX);
-}
-
 /// Gives the mixer back the master volume it had before the program started.
 unsafe fn volume_restore() {
     if MIXER == MIX_SB16 {
@@ -1212,7 +671,7 @@ unsafe fn no_interrupt_help() {
     log(b"The Sound Blaster has not sent a single interrupt (IRQ ");
     log_dec(SB.irq);
     log(b", DMA ");
-    log_dec(if SB.sixteen { SB.dma16 } else { SB.dma8 });
+    log_dec(if OUT.sixteen { SB.dma16 } else { SB.dma8 });
     log(b").\r\nPlease compare the BLASTER variable with the settings of the card, e.g.\r\n");
     log(b"SET BLASTER=A220 I5 D1 H5 T6. Under plain DOS, plug-and-play cards must first be\r\n");
     log(b"set up by their driver (Creative: CTCM or DIAGNOSE /S in AUTOEXEC.BAT).\r\n");
@@ -1364,13 +823,13 @@ unsafe fn sb_version() -> u32 {
 /// Places the DMA buffer (two halves) in the conventional memory block so that it does not
 /// cross a 64 KB page (128 KB and word aligned for 16-bit DMA).
 unsafe fn setup_dma_buffer(p: u32, len: u32) -> bool {
-    SB.half_bytes = if SB.sixteen { BLOCK * 4 } else { BLOCK };
-    let need = 2 * SB.half_bytes;
+    OUT.block_bytes = if OUT.sixteen { BLOCK * 4 } else { BLOCK };
+    let need = 2 * OUT.block_bytes;
     let mut b = (p + 15) & 0xFFFF_FFF0;
     while b + need <= p + len {
-        let page = if SB.sixteen { 0x1_FFFF } else { 0xFFFF };
+        let page = if OUT.sixteen { 0x1_FFFF } else { 0xFFFF };
         if (b | page) == ((b + need - 1) | page) {
-            SB.buf = b;
+            OUT.buf = b;
             return true;
         }
         b += 16;
@@ -1380,42 +839,42 @@ unsafe fn setup_dma_buffer(p: u32, len: u32) -> bool {
 
 /// Fills both halves, programs DMA and DSP, unmasks the interrupt and starts playback.
 unsafe fn sb_start() {
-    fill_half(0);
-    fill_half(1);
-    NEXT_HALF = 0;
-    let bytes = 2 * SB.half_bytes;
-    if SB.sixteen {
+    fill_block(0);
+    fill_block(1);
+    NEXT_BLOCK = 0;
+    let bytes = 2 * OUT.block_bytes;
+    if OUT.sixteen {
         let c = SB.dma16 - 4;
         outb(0xD4, 4 | c);
         outb(0xD8, 0);
         outb(0xD6, 0x58 | c);
         let addr_port = 0xC0 + c * 4;
-        let words = SB.buf >> 1;
+        let words = OUT.buf >> 1;
         outb(addr_port, words & 0xFF);
         outb(addr_port, (words >> 8) & 0xFF);
         outb(addr_port + 2, (bytes / 2 - 1) & 0xFF);
         outb(addr_port + 2, ((bytes / 2 - 1) >> 8) & 0xFF);
-        outb(dma16_page(SB.dma16), (SB.buf >> 16) & 0xFE);
+        outb(dma16_page(SB.dma16), (OUT.buf >> 16) & 0xFE);
         outb(0xD4, c);
     } else {
         let c = SB.dma8;
         outb(0x0A, 4 | c);
         outb(0x0C, 0);
         outb(0x0B, 0x58 | c);
-        outb(c * 2, SB.buf & 0xFF);
-        outb(c * 2, (SB.buf >> 8) & 0xFF);
+        outb(c * 2, OUT.buf & 0xFF);
+        outb(c * 2, (OUT.buf >> 8) & 0xFF);
         outb(c * 2 + 1, (bytes - 1) & 0xFF);
         outb(c * 2 + 1, ((bytes - 1) >> 8) & 0xFF);
-        outb(dma8_page(c), (SB.buf >> 16) & 0xFF);
+        outb(dma8_page(c), (OUT.buf >> 16) & 0xFF);
         outb(0x0A, c);
     }
     unmask_irq(SB.irq);
     irq_enable();
     dsp_write(0xD1); // speaker on
-    if SB.sixteen {
+    if OUT.sixteen {
         dsp_write(0x41);
-        dsp_write(SB.rate >> 8);
-        dsp_write(SB.rate & 0xFF);
+        dsp_write(OUT.rate >> 8);
+        dsp_write(OUT.rate & 0xFF);
         let len = BLOCK * 2 - 1; // samples per block (stereo)
         dsp_write(0xB6);
         dsp_write(0x30);
@@ -1434,7 +893,7 @@ unsafe fn sb_start() {
 
 /// Stops playback, masks the interrupt and resets the DSP.
 unsafe fn sb_stop() {
-    if SB.sixteen {
+    if OUT.sixteen {
         dsp_write(0xD5);
         dsp_write(0xD9);
     } else {
@@ -1444,7 +903,7 @@ unsafe fn sb_stop() {
     dsp_write(0xD3); // speaker off
     irq_disable();
     mask_irq(SB.irq);
-    if SB.sixteen {
+    if OUT.sixteen {
         outb(0xD4, 4 | (SB.dma16 - 4));
     } else {
         outb(0x0A, 4 | SB.dma8);
@@ -1484,7 +943,11 @@ fn pit_divisor(rate: u32) -> u32 {
 /// Frames of the current block that have passed when timer 0, counting down from `div` to
 /// 1 (mode 2), reads `count`.
 fn pit_frames(count: u32, div: u32) -> u32 {
-    let c = if count == 0 || count > div { div } else { count };
+    let c = if count == 0 || count > div {
+        div
+    } else {
+        count
+    };
     (div - c) * BLOCK / div
 }
 
@@ -1501,15 +964,15 @@ unsafe fn pit_position() -> u32 {
 /// [`rust_irq`] mixes the next one into the buffer that nobody plays. The renderer gets the
 /// same data at the same pace as with sound.
 unsafe fn timer_start() {
-    fill_half(0);
-    fill_half(1);
-    NEXT_HALF = 0;
+    fill_block(0);
+    fill_block(1);
+    NEXT_BLOCK = 0;
     if HDA && !hda_start() {
         // the stream does not move: the pictures go on without sound, clocked by the timer
         log(b"Playing without sound.\r\n");
         SILENT = true;
         MIXER = MIX_NONE;
-        PIT_DIV = pit_divisor(SB.rate);
+        PIT_DIV = pit_divisor(OUT.rate);
     }
     outb(0x43, 0x34); // timer 0, low then high byte, mode 2 (rate generator)
     outb(0x40, PIT_DIV & 0xFF);
@@ -1553,13 +1016,13 @@ fn dma16_page(c: u32) -> u32 {
 /// Position of the DMA transfer within the whole buffer, in frames.
 unsafe fn dma_position() -> u32 {
     let total_frames = 2 * BLOCK;
-    if SB.sixteen {
+    if OUT.sixteen {
         let port = 0xC2 + (SB.dma16 - 4) * 4;
         outb(0xD8, 0);
         let lo = inb(port);
         let hi = inb(port);
         let left = ((hi << 8) | lo) + 1; // words still to transfer
-        let done = (2 * SB.half_bytes) / 2 - (left & 0xFFFF);
+        let done = (2 * OUT.block_bytes) / 2 - (left & 0xFFFF);
         (done / 2) % total_frames
     } else {
         let port = SB.dma8 * 2 + 1;
@@ -1567,7 +1030,7 @@ unsafe fn dma_position() -> u32 {
         let lo = inb(port);
         let hi = inb(port);
         let left = ((hi << 8) | lo) + 1;
-        let done = 2 * SB.half_bytes - (left & 0xFFFF);
+        let done = 2 * OUT.block_bytes - (left & 0xFFFF);
         done % total_frames
     }
 }
@@ -2008,8 +1471,8 @@ pub extern "C" fn rust_selftest(m: *const u8, len: u32, secs: u32, view: u32, ou
         LOG_P = (&raw const SELFTEST_LOG) as u32;
         LOG_LEN = 4096;
         LOG_N = 0;
-        SB.sixteen = !pro;
-        SB.rate = if pro {
+        OUT.sixteen = !pro;
+        OUT.rate = if pro {
             1_000_000 / (1_000_000 / 22050)
         } else if high {
             44100
@@ -2020,7 +1483,7 @@ pub extern "C" fn rust_selftest(m: *const u8, len: u32, secs: u32, view: u32, ou
         if !setup_dma_buffer((&raw const FAKE_DMA) as u32, 16384) {
             return 1;
         }
-        if mp_load_ptr(m, len as usize, SB.rate as f32) <= 0 {
+        if mp_load_ptr(m, len as usize, OUT.rate as f32) <= 0 {
             return 2;
         }
         if view == 10 {
@@ -2050,7 +1513,7 @@ pub extern "C" fn rust_selftest(m: *const u8, len: u32, secs: u32, view: u32, ou
         while f < frames {
             let now = f as f64 * 1000.0 / fps as f64;
             // the "interrupt": a block whenever its half has been played
-            while (N_IRQ as f64) * BLOCK as f64 * 1000.0 / SB.rate as f64 <= now {
+            while (N_IRQ as f64) * BLOCK as f64 * 1000.0 / OUT.rate as f64 <= now {
                 rust_sb_irq_selftest();
             }
             let c1 = tsc();
@@ -2151,8 +1614,8 @@ static mut REF_CHAN: [f32; 32 * 1024] = [0.0; 32 * 1024];
 /// the difference is more than 1 % of the signal (signal-to-difference ratio under 40 dB).
 unsafe fn mixer_check(m: *const u8, len: u32, secs: u32) -> u32 {
     let rp = &mut *(&raw mut REF_PLAYER);
-    rp.load(m, len as usize, SB.rate as f32);
-    let blocks = secs * SB.rate / BLOCK;
+    rp.load(m, len as usize, OUT.rate as f32);
+    let blocks = secs * OUT.rate / BLOCK;
     let (mut sig, mut diff, mut worst) = (0.0f64, 0.0f64, 0.0f64);
     let mut b = 0;
     while b < blocks {
@@ -2296,8 +1759,8 @@ pub extern "C" fn rust_selftest_log(len: *mut u32) -> u32 {
 }
 
 unsafe fn rust_sb_irq_selftest() {
-    let h = NEXT_HALF;
-    fill_half(h);
-    NEXT_HALF = h ^ 1;
+    let h = NEXT_BLOCK;
+    fill_block(h);
+    NEXT_BLOCK = h ^ 1;
     N_IRQ += 1;
 }

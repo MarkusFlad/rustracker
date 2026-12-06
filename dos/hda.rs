@@ -1,15 +1,19 @@
-//! Intel High Definition Audio for the DOS edition: sound on PCs without a Sound Blaster.
+//! Intel High Definition Audio for the DOS and UEFI editions: sound on PCs without a Sound
+//! Blaster.
 //!
-//! The controller is a PCI device with its registers in a memory window. The program runs in
-//! 32-bit protected mode without paging, so it reads and writes them directly. It sends verbs
-//! to the codec over the command rings CORB and RIRB (polled, no interrupts) and plays one
-//! output stream: a buffer of two halves, described by a list of two entries, which the
-//! controller reads by DMA over and over. The controller's interrupt is not used: timer 0
-//! interrupts four times per block (as without sound, see `timer_start` in dos.rs) and
-//! [`hda_half_done`] looks at the stream position, like the Sound Blaster's interrupt after
-//! each half. The stream position is also the clock of the display.
+//! The controller is a PCI device with its registers in a memory window. The program reads
+//! and writes them directly (DOS: 32-bit protected mode without paging; UEFI: the firmware
+//! maps memory one to one). It sends verbs to the codec over the command rings CORB and RIRB
+//! (polled, no interrupts) and plays one output stream: a buffer of `HDA_BLOCKS` blocks,
+//! described by a list with one entry per block, which the controller reads by DMA over and
+//! over. The controller's interrupt is not used: a timer looks at the stream position several
+//! times per block (DOS: timer 0, see `timer_start` in dos.rs; UEFI: a timer event) and
+//! [`hda_block_left`] tells when a block has been played, like the Sound Blaster's interrupt
+//! after each half. The stream position is also the clock of the display.
 //!
-//! The codec side (finding the path from a converter to the jacks) is in `src/hda_codec.rs`.
+//! The platform layer provides `HDA_BLOCKS`, `hda_memory` (memory below 4 GB for the rings
+//! and buffers) and `udelay` (waiting some microseconds). The codec side (finding the path from a converter to the jacks) is in
+//! `src/hda_codec.rs`.
 
 use super::*;
 use crate::hda_codec::*;
@@ -55,7 +59,7 @@ pub(super) static mut HDA: bool = false; // sound plays over HD Audio
 static mut BAR: u32 = 0; // physical address of the registers
 static mut SD: u32 = 0; // offset of the output stream descriptor
 static mut CAD: u32 = 0; // codec address
-static mut CORB: u32 = 0; // physical addresses in MEM
+static mut CORB: u32 = 0; // physical addresses (in the memory from `hda_memory`)
 static mut RIRB: u32 = 0;
 static mut BDL: u32 = 0;
 static mut BUF: u32 = 0;
@@ -73,11 +77,10 @@ static mut FAILS: u32 = 0; // commands without answer
 static mut RUNNING: bool = false;
 static mut CODEC: Codec = EMPTY_CODEC;
 static mut PLAN: Plan = EMPTY_PLAN;
-/// CORB (1 KB), RIRB (2 KB), the buffer descriptor list, the sample buffer (two blocks of
-/// 16-bit stereo) and the DMA position buffer, each on a 128-byte boundary.
-static mut MEM: [u32; MEM_WORDS] = [0; MEM_WORDS];
-/// Size of `MEM` in 32-bit words.
-const MEM_WORDS: usize = 2944;
+/// Bytes of memory the driver needs: CORB (1 KB), RIRB (2 KB), the buffer descriptor list
+/// (up to 8 entries), the sample buffer (`HDA_BLOCKS` blocks of 16-bit stereo) and the DMA
+/// position buffer, each on a 128-byte boundary, plus 128 for the alignment.
+pub(super) const HDA_MEM_BYTES: u32 = 3200 + HDA_BLOCKS * BLOCK * 4 + 256 + 128;
 
 unsafe fn r8(off: u32) -> u32 {
     peek8(phys(BAR + off) as *const u8)
@@ -98,15 +101,6 @@ unsafe fn w32(off: u32, v: u32) {
     poke32(phys(BAR + off) as *mut u32, v);
 }
 
-/// Waits about `us` microseconds (a read of port 80h takes about one on PC hardware).
-unsafe fn udelay(us: u32) {
-    let mut i = 0;
-    while i < us {
-        inb(0x80);
-        i += 1;
-    }
-}
-
 /// Waits until `(r8(off) & mask) == want`, at most about 10 ms.
 unsafe fn wait8(off: u32, mask: u32, want: u32) -> bool {
     let mut i = 0;
@@ -114,7 +108,7 @@ unsafe fn wait8(off: u32, mask: u32, want: u32) -> bool {
         if r8(off) & mask == want {
             return true;
         }
-        inb(0x80);
+        udelay(1);
         i += 1;
     }
     false
@@ -157,7 +151,7 @@ fn send(ctx: usize, nid: u32, cmd: u32) -> u32 {
                     return resp;
                 }
             }
-            inb(0x80);
+            udelay(1);
             n += 1;
         }
         FAILS += 1;
@@ -213,13 +207,13 @@ unsafe fn rings_start() -> bool {
     w16(CORBRP, 0x8000); // reset the read pointer (some controllers want to see it set)
     let mut i = 0;
     while i < 1000 && r16(CORBRP) & 0x8000 == 0 {
-        inb(0x80);
+        udelay(1);
         i += 1;
     }
     w16(CORBRP, 0);
     i = 0;
     while i < 1000 && r16(CORBRP) & 0x8000 != 0 {
-        inb(0x80);
+        udelay(1);
         i += 1;
     }
     w16(CORBWP, 0);
@@ -245,20 +239,25 @@ unsafe fn controller_off() {
     w32(GCTL, r32(GCTL) & 0xFFFF_FFFE);
 }
 
-/// Places CORB, RIRB, buffer descriptor list and sample buffer in `MEM` and clears it.
-unsafe fn layout() {
-    let lin = (&raw mut MEM) as u32;
+/// Places CORB, RIRB, buffer descriptor list and sample buffer in the memory from
+/// `hda_memory` and clears it; false without memory.
+unsafe fn layout() -> bool {
+    let p = hda_memory(HDA_MEM_BYTES);
+    if p == 0 {
+        return false;
+    }
     let mut i = 0;
-    while i < MEM_WORDS as u32 {
-        poke32((lin + i * 4) as *mut u32, 0);
+    while i < HDA_MEM_BYTES / 4 {
+        poke32(phys(p + i * 4) as *mut u32, 0);
         i += 1;
     }
-    let a = (BASE + lin + 127) & 0xFFFF_FF80;
+    let a = (p + 127) & 0xFFFF_FF80;
     CORB = a;
     RIRB = a + 1024;
     BDL = a + 3072;
     BUF = a + 3200;
-    POSBUF = BUF + 2 * BLOCK * 4; // 30 streams * 8 bytes at most
+    POSBUF = BUF + HDA_BLOCKS * BLOCK * 4; // 30 streams * 8 bytes at most
+    true
 }
 
 unsafe fn log_bdf(bus: u32, dev: u32, f: u32) {
@@ -276,7 +275,10 @@ unsafe fn log_bdf(bus: u32, dev: u32, f: u32) {
 /// # Returns
 /// True if the sound can play over HD Audio (then [`hda_start`] starts it).
 pub(super) unsafe fn hda_init(vol: u32, vmax: u32) -> bool {
-    layout();
+    if !layout() {
+        log(b"HD Audio: no memory for its buffers\r\n");
+        return false;
+    }
     // first pass without Intel's display audio at 00:03.0 (Haswell, Broadwell: HDMI only,
     // and it needs the graphics driver's power well), second pass with it
     let mut pass = 0;
@@ -430,7 +432,15 @@ unsafe fn codec(a: u32, vol: u32, vmax: u32) -> bool {
     }
     log(b"\r\n");
     w16(SD + SD_FMT, PLAN.format);
-    apply(&*(&raw const CODEC), &*(&raw const PLAN), a as usize, send, TAG, vol, vmax);
+    apply(
+        &*(&raw const CODEC),
+        &*(&raw const PLAN),
+        a as usize,
+        send,
+        TAG,
+        vol,
+        vmax,
+    );
     if FAILS != 0 {
         log(b"The codec did not answer every command.\r\n");
     }
@@ -438,8 +448,8 @@ unsafe fn codec(a: u32, vol: u32, vmax: u32) -> bool {
     true
 }
 
-/// Sets up the first output stream: reset, the two halves of the buffer as its descriptor
-/// list, stream number `TAG`. Not yet running; the format follows once a codec is chosen.
+/// Sets up the first output stream: reset, the blocks of the buffer as its descriptor list,
+/// stream number `TAG`. Not yet running; the format follows once a codec is chosen.
 unsafe fn stream_setup() -> bool {
     let gcap = r16(GCAP);
     let iss = (gcap >> 8) & 15;
@@ -461,7 +471,7 @@ unsafe fn stream_setup() -> bool {
     }
     let half = BLOCK * 4;
     let mut e = 0;
-    while e < 2 {
+    while e < HDA_BLOCKS {
         let p = phys(BDL + e * 16);
         poke32(p as *mut u32, BUF + e * half);
         poke32((p + 4) as *mut u32, 0);
@@ -470,8 +480,8 @@ unsafe fn stream_setup() -> bool {
         e += 1;
     }
     w32(SD + SD_CTL, (TAG << 20) | 0x1C00_0000);
-    w32(SD + SD_CBL, 2 * half);
-    w16(SD + SD_LVI, 1);
+    w32(SD + SD_CBL, HDA_BLOCKS * half);
+    w16(SD + SD_LVI, HDA_BLOCKS - 1);
     w32(SD + SD_BDPL, BDL);
     w32(SD + SD_BDPU, 0);
     // the DMA position buffer: a second way to read where the stream is
@@ -480,13 +490,14 @@ unsafe fn stream_setup() -> bool {
     true
 }
 
-/// Sample rate of the plan, buffer address and size for `fill_half`.
+/// Sample rate of the plan, buffer address and bytes per block for `fill_block`.
 pub(super) unsafe fn hda_buffer() -> (u32, u32, u32) {
     (PLAN.rate, BUF, BLOCK * 4)
 }
 
-/// Lets the stream run (the buffer is filled) and checks within 20 ms that it moves, in
-/// the position register LPIB or in the DMA position buffer.
+/// Lets the stream run (the buffer is filled) and checks within 100 ms that it moves, in
+/// the position register LPIB or in the DMA position buffer (an emulated controller may
+/// only move it when its sound output asks for data, every 10 ms or so).
 ///
 /// # Returns
 /// False if it does not move: then the log gets the controller's registers and the stream
@@ -496,7 +507,7 @@ pub(super) unsafe fn hda_start() -> bool {
     w32(SD + SD_CTL, (TAG << 20) | 0x1C00_0000 | 0x1E); // run, interrupt enables as Linux
     RUNNING = true;
     let mut i = 0;
-    while i < 20 {
+    while i < 100 {
         udelay(1000);
         if r32(SD + SD_LPIB) != 0 {
             USE_POSBUF = false;
@@ -546,8 +557,16 @@ unsafe fn diagnosis() {
     field(b" SSYNC ", r32(SSYNC), 8);
     log(b"\r\n");
     field(b" PCI ", pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x04), 8);
-    field(b" TCSEL ", pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x44) & 0xFF, 2);
-    field(b" DEVC ", pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x78) & 0xFFFF, 4);
+    field(
+        b" TCSEL ",
+        pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x44) & 0xFF,
+        2,
+    );
+    field(
+        b" DEVC ",
+        pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x78) & 0xFFFF,
+        4,
+    );
     field(b" PM D", power_state(), 1);
     field(b" BDL ", r32(SD + SD_BDPL), 8);
     field(b" ", peek32(phys(BDL) as *const u32), 8);
@@ -590,12 +609,12 @@ pub(super) unsafe fn hda_position() -> u32 {
     } else {
         r32(SD + SD_LPIB)
     };
-    p % (2 * BLOCK * 4)
+    p % (HDA_BLOCKS * BLOCK * 4)
 }
 
-/// True if the stream has left half `h` (it plays the other one now), like the Sound
-/// Blaster's interrupt at the end of a half.
-pub(super) unsafe fn hda_half_done(h: u32) -> bool {
+/// True if the stream has left block `h` (the one it played when the block before was
+/// refilled), like the Sound Blaster's interrupt at the end of a half.
+pub(super) unsafe fn hda_block_left(h: u32) -> bool {
     hda_position() / (BLOCK * 4) != h
 }
 
@@ -604,7 +623,14 @@ pub(super) unsafe fn hda_volume(v: u32, vmax: u32) -> bool {
     if !has_volume(&*(&raw const PLAN)) {
         return false;
     }
-    set_volume(&*(&raw const CODEC), &*(&raw const PLAN), CAD as usize, send, v, vmax);
+    set_volume(
+        &*(&raw const CODEC),
+        &*(&raw const PLAN),
+        CAD as usize,
+        send,
+        v,
+        vmax,
+    );
     true
 }
 
@@ -621,7 +647,7 @@ pub(super) unsafe fn hda_stop() {
     HDA = false;
 }
 
-/// Called by dos/entry.asm on a CPU exception: a running stream would repeat its buffer
+/// Called on a CPU exception (dos/entry.asm): a running stream would repeat its buffer
 /// forever.
 #[no_mangle]
 pub extern "C" fn rust_cleanup() {

@@ -6,7 +6,8 @@ wird und welchen Weg Bild und Ton von Rust bis zur VGA-Karte und zum Sound Blast
 
 Ziel war ein Pentium (gedacht ist ein Pentium 133) mit VGA (Modus 13h, 320 × 200 Pixel, 256
 Farben) und Sound Blaster 16 oder 2.0/Pro, unter DOS ohne Speichermanager. In DOSBox läuft das
-Programm genauso.
+Programm genauso. Auf PCs, die kein DOS mehr starten, läuft dasselbe Programm als UEFI-Anwendung; wie, beschreibt
+[UEFI.md](UEFI.md).
 
 ## Überblick
 
@@ -16,15 +17,17 @@ Programm genauso.
 | `dos/entry.asm` | Assembler, 32 Bit | Einstieg in `RTRACK.BIN`: Segmente, Interrupt-Tabelle, Interrupt-Controller, Interrupt-Einsprung, Port-Zugriffe |
 | `dos/rt.asm` | Assembler, 32 Bit | `memcpy`, `memset`, `memmove`, `memcmp`, die der Compiler aufruft, und zwei Hilfen für Speicherzugriffe, die der Compiler nicht wegoptimieren darf |
 | `dos/dos.rs` | Rust | die DOS-Schicht: Sound Blaster, DMA, Interrupt-Logik, Tastatur, Palette, VGA-Ausgabe, Kommandozeile, Meldungen |
+| `dos/play.rs` | Rust | gemeinsam mit der UEFI-Edition: Mischen Block für Block, Renderer-Slots, Uhr der Anzeige, Tasten, Hauptschleife, Benchmark-Details |
+| `dos/hda.rs` | Rust | gemeinsam mit der UEFI-Edition: Intel HD Audio (Controller, Befehlsringe, Ausgabestrom); die Codec-Seite steht in `src/hda_codec.rs` |
 | `dos/rtrack.rs` | Rust | Wurzel des Crates: bindet die Quellen aus `src/` ein und übersetzt sie mit `--cfg dos` |
 | `src/*.rs` | Rust | Replayer, FFT, Framebuffer-Renderer mit allen Ansichten: dieselben Dateien wie im Browser |
 | `dos/link.ld` | Linker-Skript | legt alles als flaches Abbild ab Adresse 0 ab |
 | `dos/selftest.asm` | Assembler, 32 Bit | Testrahmen für Linux: lässt den Rust-Teil ohne Hardware laufen |
 | `dos/build.sh`, `dos/package.sh` | Shell | bauen und packen |
 
-Von rund 2 200 Zeilen in `dos/` sind etwa 1 100 Assembler (davon knapp 700 der Lader) und
-etwa 1 100 Rust. Der weitaus größte Teil des Programms, Replayer und Renderer, kommt
-unverändert aus `src/`.
+Von rund 4 400 Zeilen in `dos/` sind etwa 1 250 Assembler (davon gut 700 der Lader) und
+etwa 3 150 Rust, davon gut 1 300 (`play.rs`, `hda.rs`) gemeinsam mit der UEFI-Edition. Der
+weitaus größte Teil des Programms, Replayer und Renderer, kommt unverändert aus `src/`.
 
 ## Warum eine .COM- und eine .BIN-Datei?
 
@@ -136,6 +139,13 @@ Für DOS gibt es mit `--cfg dos` nur wenige Abweichungen in `src/`:
   Kanalzustand in Gleitkomma, damit die Effekte des Replayers unverändert bleiben. Der
   Testrahmen vergleicht beide (Ansicht 10): Der Abstand liegt bei über 50 dB unter dem Signal,
   also unter dem Rauschen der 8-Bit-Samples selbst.
+
+**Gemeinsam mit der UEFI-Edition (`dos/play.rs`).** Was nicht an DOS hängt, steht in einem
+eigenen Modul, das auch die UEFI-Edition benutzt: Mischen eines Blocks in den Ausgabepuffer
+(`fill_block`), Abholen eines Blocks für den Renderer, die Uhr der Anzeige aus Blockzahl und
+Position, die Tasten, die Hauptschleife und die Benchmark-Details. Es ist ein Untermodul von
+`dos/dos.rs` und ruft für alles, was an der Hardware hängt, Funktionen der DOS-Schicht auf
+(`next_key`, `present`, `block_position` …); die Liste steht in [UEFI.md](UEFI.md#was-dos-und-uefi-teilen).
 
 **Speziell für DOS (`dos/dos.rs`).**
 
@@ -388,9 +398,10 @@ ob der Controller die Hälfte verlassen hat, die er gerade spielte. Wenn ja, mis
 nächsten Block hinein. Die Position im Puffer ist auch die Uhr der Anzeige, so genau wie sonst
 der DMA-Zähler des Sound Blasters. Sie steht im Register `LPIB` des Datenstroms und zusätzlich
 im DMA-Positionspuffer, in den der Controller die Positionen aller Datenströme schreibt; das
-Programm nimmt, was sich nach dem Start bewegt. Bewegt sich innerhalb von 20 ms keines von
+Programm nimmt, was sich nach dem Start bewegt. Bewegt sich innerhalb von 100 ms keines von
 beiden, schreibt es die wichtigsten Register des Controllers in die Meldungen und spielt ohne
-Ton weiter.
+Ton weiter. Die UEFI-Edition benutzt denselben Treiber, dort mit vier Blöcken statt zwei Hälften
+und einem Timer-Event der Firmware statt Timer 0 ([UEFI.md](UEFI.md#der-weg-des-klangs)).
 
 Die Lautstärke regelt der Verstärker auf dem Weg, der dem DAC am nächsten liegt; beim Realtek
 ALC898 ist das der Mischer 0Ch mit 0,75 dB pro Stufe. Das Programm startet bei −12 dB, weil

@@ -76,6 +76,24 @@
     <tr><td><kbd>Esc</kbd></td><td>Ende</td><td></td><td></td></tr>
   </table>
   <p>Wie die DOS-Edition gebaut ist (Lader, Protected Mode, Sound Blaster, VGA-Palette): <a href="https://github.com/MarkusFlad/rustracker/blob/main/docs/DOS.md">docs/DOS.md</a>.</p>
+
+  <h2 id="uefi">UEFI: dasselbe Programm für heutige PCs</h2>
+  <p>Viele PCs starten kein DOS mehr, weil ihrer UEFI-Firmware das Kompatibilitätsmodul (CSM) fehlt.
+     Für sie gibt es das Programm als UEFI-Anwendung: Den Ordner <code>EFI</code> aus der ZIP auf einen
+     FAT32-Stick kopieren (auch neben DOS), im Boot-Menü des PCs „UEFI: …“ wählen, Secure Boot muss aus sein.
+     Renderer, Mischer, Benchmark und der Treiber für Intel HD Audio sind die der DOS-Edition; Bild, Tastatur,
+     Timer und Dateien kommen von der Firmware. Auf einem echten PC ist diese Fassung noch nicht getestet.</p>
+  <a class="dl" href="rtrack-uefi.zip">⬇ rtrack-uefi.zip</a>
+  <span style="color:#6fa883">EFI/BOOT/BOOTX64.EFI, EFI/BOOT/NEON.MOD, README-UEFI.TXT</span>
+  <div class="big">
+    <figure><img src="uefi-qemu.png" alt="Die UEFI-Edition in QEMU" onerror="this.parentNode.style.display='none'"><figcaption>In QEMU mit der UEFI-Firmware OVMF und HD Audio (CI)</figcaption></figure>
+    <figure><img src="uefi-harness.png" alt="Die UEFI-Edition im Testrahmen"><figcaption>Im Testrahmen, der die Firmware spielt: 640×480, zweifach vergrößert</figcaption></figure>
+  </div>
+  <p>Was das Programm in QEMU ausgegeben hat:</p>
+  <pre id="uefilog">(wird geladen …)</pre>
+  <p>Optionen (in <code>RTRACK.CFG</code> neben <code>BOOTX64.EFI</code> oder auf der Kommandozeile der UEFI-Shell):
+     <code>/B</code> Benchmark, <code>/G</code> Bildschirmmodus der Firmware behalten, <code>/N</code> ohne Ton,
+     dazu ein Song-Name. Wie die UEFI-Edition gebaut ist: <a href="https://github.com/MarkusFlad/rustracker/blob/main/docs/UEFI.md">docs/UEFI.md</a>.</p>
   <p>Eine Einbettung mit js-dos (DOSBox im Browser) haben wir versucht: dessen Emulator stürzt schon an der
      DOS-Eingabeaufforderung ab, unabhängig vom Rustracker. Deshalb hier Bilder statt Emulator.</p>
 </main>
@@ -83,6 +101,12 @@
   fetch("normal-result.txt").then(r => r.ok ? r.text() : Promise.reject())
     .then(t => { document.getElementById("log").textContent = t.trim(); })
     .catch(() => { document.getElementById("log").textContent = "(nicht vorhanden)"; });
+  fetch("uefi-qemu.txt").then(r => r.ok ? r.text() : Promise.reject())
+    .then(t => {
+      const lines = t.split("\n").filter(l => /RUSTRACKER|HD Audio|codec|Screen|Stopped|sound|Bye/.test(l));
+      document.getElementById("uefilog").textContent = lines.join("\n").trim() || "(nichts gefunden)";
+    })
+    .catch(() => { document.getElementById("uefilog").textContent = "(nicht vorhanden)"; });
   fetch("bench.txt").then(r => r.ok ? r.text() : Promise.reject())
     .then(t => { document.getElementById("bench").textContent = t.trim(); })
     .catch(() => { document.getElementById("bench").textContent = "(nicht vorhanden)"; });

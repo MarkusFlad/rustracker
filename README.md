@@ -12,6 +12,7 @@ kompiliert und spielt im Browser über ein AudioWorklet ab. Dazu gibt es ein Osz
 - [▶ Framebuffer-Edition](https://markusflad.github.io/rustracker/fb/): jedes Pixel von Rust gezeichnet, nur ein paar Zeilen JavaScript
 - [▶ Promo-Video](https://markusflad.github.io/rustracker/video/): gut eine Minute Rustracker, gerendert vom Rustracker selbst
 - [▶ DOS-Edition](https://markusflad.github.io/rustracker/dos/): derselbe Rust-Code für Pentium, VGA 320×200 und Sound Blaster, mit Screenshots aus DOSBox und der ZIP für einen echten PC oder DOSBox
+- [▶ UEFI-Edition](https://markusflad.github.io/rustracker/dos/#uefi): das DOS-Programm als `BOOTX64.EFI` für heutige PCs, die kein DOS mehr starten, zum Booten vom USB-Stick
 
 [![Promo-Video](https://markusflad.github.io/rustracker/video/rustracker_thumbnail.jpg)](https://markusflad.github.io/rustracker/video/)
 
@@ -93,6 +94,8 @@ cargo run --release --bin fbshot -- www/drozerix_-_neon_techno.mod /tmp/frames 1
   Blaster, VGA).
 - [docs/PENTIUM.md](docs/PENTIUM.md): wie wir die DOS-Edition auf einem echten Pentium 133
   gemessen und etwa doppelt so schnell gemacht haben.
+- [docs/UEFI.md](docs/UEFI.md): wie dasselbe Programm ohne DOS von der UEFI-Firmware startet
+  (Timer-Event, GOP, Tastatur, Dateien) und wie wir es ohne echten PC testen.
 
 Jede öffentliche Funktion ist mit Zweck, Argumenten und Rückgabewert dokumentiert (die CI
 bricht ab, wenn etwas fehlt). Als HTML ansehen:
@@ -340,8 +343,9 @@ Edition fragt Rust nach der Szene (`vis_bench_tick`, `vis_bench_view`) und zeich
 | **WebAssembly** | Build mit `cargo` für `wasm32-unknown-unknown` **und** über `preview/minicore.rs`. Der zweite Build stellt sicher, dass die Bibliothek weiterhin nur den Sprachkern nutzt. Dazu kommt der Mandelbrot-SIMD-Kern (`mandel.wasm`). Danach laufen in Node `tests/wasm_smoke.mjs` (Exporte, Laden, Klang, FFT, Vergleich mit dem nativen Rendern auf ±2 LSB) und `tests/vis_smoke.mjs` (Framebuffer-Renderer, mit und ohne SIMD-Kern). Zum Schluss werden die Skripte beider Seiten geprüft und die Website als Artefakt `site` gebaut. |
 | **Songs** | Erzeugt die beiden eigenen Songs neu aus `songs/*.py` und prüft, dass der Rust-Player sie abspielt |
 | **Video** | Nicht bei Pull Requests: rendert das Promo-Video mit `tools/promo/make_video.sh` (siehe unten) und stellt es als Artefakt `video` bereit |
+| **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (ohne Ton, mit nachgebildetem HD Audio, nur mit `Blt`, langsamer Firmware-Timer, Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
 | **DOS** | Baut die DOS-Edition (`dos/build.sh`), lässt sie im Linux-Testrahmen ohne Hardware durch alle Ansichten laufen (`dos/selftest_check.py`), spielt sie in DOSBox mit Sound Blaster 16 ab (`dos/dosbox_test.sh`: 8 s mit dynamischem, 30 s mit normalem CPU-Kern, mit Screenshots, dazu ein Benchmark mit 3 s pro Szene; noch nicht blockierend) und packt ZIP, Seite und Bilder als Artefakt `dos` |
-| **Pages** | Nur bei Push auf den Standard-Branch (`main` oder `master`): veröffentlicht beide Editionen mit „Neon Techno“ auf GitHub Pages (klassisch unter `/`, Framebuffer unter `/fb/`), das Promo-Video unter `/video/` und die DOS-Edition unter `/dos/` |
+| **Pages** | Nur bei Push auf den Standard-Branch (`main` oder `master`): veröffentlicht beide Editionen mit „Neon Techno“ auf GitHub Pages (klassisch unter `/`, Framebuffer unter `/fb/`), das Promo-Video unter `/video/` und die DOS-Edition unter `/dos/`, mit der UEFI-Edition daneben |
 
 Für GitHub Pages musst du einmalig unter *Settings → Pages → Source* „GitHub Actions“ wählen.
 Danach öffnet [https://markusflad.github.io/rustracker/](https://markusflad.github.io/rustracker/) direkt den Tracker und [https://markusflad.github.io/rustracker/fb/](https://markusflad.github.io/rustracker/fb/) die Framebuffer-Edition; die WASM-Dateien dafür baut die CI bei jedem Push neu.
@@ -370,9 +374,10 @@ Gleitkomma auf der x87-FPU). Dazu kommen ein paar hundert Zeilen DOS-Schicht:
 |---|---|
 | `dos/stub.asm` | `RTRACK.COM`, 16-Bit-Lader: lädt `RTRACK.BIN` und den Song über XMS (oder INT 15h) in den Erweiterungsspeicher, reserviert den DMA-Puffer, schaltet VGA-Modus 13h ein und springt in den 32-Bit-Protected-Mode; danach stellt es Real Mode, Interrupt-Controller und Textmodus wieder her und zeigt die Meldungen des Programms |
 | `dos/entry.asm` | 32-Bit-Einstieg: Interrupt-Tabelle, Interrupt-Controller auf 20h–2Fh, FPU-Zustand im Interrupt sichern, Ports für Rust |
-| `dos/hda.rs` | Intel HD Audio ohne Sound Blaster: PCI-Suche, Reset, Befehlsringe CORB/RIRB, ein Ausgabestrom, dessen Position der Timer abfragt |
+| `dos/hda.rs` | Intel HD Audio ohne Sound Blaster: PCI-Suche, Reset, Befehlsringe CORB/RIRB, ein Ausgabestrom, dessen Position der Timer abfragt (auch in der UEFI-Edition) |
 | `src/hda_codec.rs` | Die Codec-Seite von HD Audio: Graph lesen, Weg vom DAC zu den analogen Buchsen suchen und einschalten (getestet gegen den Dump eines Realtek ALC898 und auf diesem Rechner) |
 | `dos/dos.rs` | Sound Blaster 16 (22,05 kHz Stereo, 16 Bit; mit `/H` 44,1 kHz) oder 2.0/Pro (22 kHz Mono, 8 Bit) mit Auto-Init-DMA, gemischt im Interrupt; Tastatur; Umrechnung der RGBA-Bilder auf eine Palette, die dem Bild folgt (die 256 häufigsten Farben aus den 262 144 der VGA, die übrigen auf die nächstliegende abgebildet, ohne Dithering); Anzeige im Strahlrücklauf, mit `/X` im Mode X mit drei Bildseiten |
+| `dos/play.rs` | Gemeinsam mit der UEFI-Edition: Mischen Block für Block, Renderer-Slots, Uhr der Anzeige, Tasten, Hauptschleife, Benchmark-Details |
 | `dos/rt.asm` | `memcpy` und Co., die der Compiler aufruft |
 | `dos/rtrack.rs` | Crate-Wurzel: bindet `src/` mit `--cfg dos` ein (kleine Puffer, Linien in Festkomma statt vieler langsamer Gleitkomma-Umwandlungen) |
 | `dos/selftest.asm` | Linux-Testrahmen (i386): spielt ohne Hardware und schreibt das letzte Bild |
@@ -415,6 +420,39 @@ Realtek ALC898 des Boards: Der Benchmark ist dort 30-mal so schnell, die Ansicht
 pro Sekunde ([Vergleich](docs/PENTIUM.md#7-zum-vergleich-ein-haswell-von-2013)).
 Daneben läuft die DOS-Edition bei
 jedem Push in DOSBox (siehe [Continuous Integration](#continuous-integration)).
+
+## UEFI-Edition (`uefi/`)
+
+Heutige PCs starten oft kein DOS mehr, weil ihrer UEFI-Firmware das Kompatibilitätsmodul (CSM)
+fehlt. Für sie gibt es dasselbe Programm als UEFI-Anwendung: `BOOTX64.EFI` auf einem
+FAT-formatierten USB-Stick, im Boot-Menü des PCs als „UEFI: …“ zu wählen. Renderer,
+Festkomma-Mischer, Hauptschleife, Benchmark und HD-Audio-Treiber sind die der DOS-Edition
+(`--cfg dos`, `dos/play.rs`, `dos/hda.rs`); nur die Schicht darunter ist neu:
+
+| Datei | Aufgabe |
+|---|---|
+| `uefi/uefi.rs` | Tabellen der Firmware; ein Timer-Event fragt den HD-Audio-Strom (vier Blöcke) ab und mischt nach; Bild über das Graphics Output Protocol, ganzzahlig vergrößert, nur geänderte Pixel; Tastatur der Firmware, übersetzt in die Scancodes der DOS-Edition; Song und `RTRACK.CFG` vom Stick, `RTRACK.LOG` und `BENCH.TXT` dorthin |
+| `uefi/rt64.asm` | `memcpy` und Co., Ports, Gerätespeicher, Zeitstempelzähler (64 Bit, Aufrufkonvention von Microsoft) |
+| `uefi/rtrack.rs` | Crate-Wurzel, übersetzt für `x86_64-pc-windows-msvc` (PE/COFF wie UEFI, mit SSE) und mit `lld-link` zur EFI-Anwendung verbunden |
+| `uefi/harness.c` | Linux-Testprogramm, das die Firmware spielt, mit nachgebildetem HD-Audio-Controller |
+| `uefi/qemu_test.sh` | Start in QEMU mit der OVMF-Firmware und HD Audio (in der CI) |
+
+Bauen (braucht `nasm` und `lld-link` aus LLVM; für den Testrahmen einen C-Compiler):
+
+```sh
+uefi/build.sh harness                                   # -> uefi/out/BOOTX64.EFI, NEON.MOD, harness
+mkdir -p /tmp/vol/EFI/BOOT && cp uefi/out/BOOTX64.EFI uefi/out/NEON.MOD /tmp/vol/EFI/BOOT/
+uefi/out/harness /tmp/vol -c 'x.efi /T8' -a -o /tmp/bild.ppm   # 8 s mit HD Audio, letztes Bild
+uefi/package.sh /tmp/uefi-site                          # rtrack-uefi.zip
+```
+
+Ohne Song spielt es `NEON.MOD` neben `BOOTX64.EFI`; einen anderen Song und Optionen nennt man in
+`RTRACK.CFG` im selben Ordner oder auf der Kommandozeile der UEFI-Shell. `/B` startet den
+Benchmark, `/G` behält den Bildschirmmodus der Firmware (sonst der kleinste mit mindestens
+640 × 400, meist 640 × 480 mit zweifach vergrößertem Bild), `/N` spielt ohne Ton. Tasten wie
+in der DOS-Edition, alle Ansichten sind dabei. Secure Boot muss aus sein, das Programm ist nicht
+signiert. Die Kurzanleitung steht in `uefi/README.TXT`, den Aufbau beschreibt
+[docs/UEFI.md](docs/UEFI.md). Auf einem echten PC ist die UEFI-Edition noch nicht getestet.
 
 ## Promo-Video
 

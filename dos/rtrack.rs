@@ -28,10 +28,12 @@ pub mod replayer;
 pub mod spectrum;
 #[path = "../src/vis.rs"]
 pub mod vis;
-#[path = "../src/vis_demo.rs"]
-mod vis_demo;
+#[path = "../src/vis_bench.rs"]
+mod vis_bench;
 #[path = "../src/vis_cube.rs"]
 mod vis_cube;
+#[path = "../src/vis_demo.rs"]
+mod vis_demo;
 #[path = "../src/vis_lake.rs"]
 mod vis_lake;
 #[path = "../src/vis_mandel.rs"]
@@ -40,8 +42,6 @@ mod vis_mandel;
 mod vis_osc;
 #[path = "../src/vis_spec.rs"]
 mod vis_spec;
-#[path = "../src/vis_bench.rs"]
-mod vis_bench;
 #[path = "../src/vis_ui.rs"]
 mod vis_ui;
 #[path = "../src/vis_voxel.rs"]
@@ -50,3 +50,5 @@ mod vis_voxel;
 pub mod voxel_space;
 
 mod dos;
+/// For the cube's part of the benchmark details (vis_cube.rs).
+pub(crate) use dos::play::{tsc, CUBE_T};
