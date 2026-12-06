@@ -660,6 +660,47 @@ unter Linux an den Merkmalen `constant_tsc` und `nonstop_tsc` zu erkennen), auch
 im Turbo schneller läuft. Die Millisekunden stimmen trotzdem, denn sie kommen aus demselben
 Zähler, umgerechnet mit der Abspielposition.
 
+### Derselbe Haswell unter UEFI
+
+Auf demselben PC läuft auch die [UEFI-Edition](UEFI.md), direkt von der Firmware gestartet,
+mit Ton über denselben Codec. Renderer, Festkomma-Mischer und Benchmark sind dieselben wie unter
+DOS; anders sind der Befehlssatz (x86-64 mit SSE2 statt 32 Bit mit x87) und der Weg des Bildes
+(Framebuffer der Firmware mit 640 × 480, das Bild zweifach vergrößert, nur geänderte Pixel,
+statt VGA-Speicher bei A0000h).
+
+| Ansicht | DOS | UEFI | |
+|---|---|---|---|
+| Oszilloskop | 459,5 | 4404 | ×9,6 |
+| Spektrum 2D | 485,4 | 5219 | ×10,8 |
+| Spektrum 3D | 391,6 | 483,2 | ×1,2 |
+| Mandelbrot | 61,7 | 53,7 | ×0,87 |
+| Würfel | 227,1 | 230,7 | ×1,0 |
+| Voxel | 198,7 | 214,6 | ×1,1 |
+| See | 233,9 | 135,0 | ×0,58 |
+| Demoszene | 503,2 | 5529 | ×11 |
+| **Gesamtwert** | 270,4 | 620,7 | ×2,3 |
+
+Zwei Dinge ziehen in entgegengesetzte Richtungen:
+
+- **Der Renderer rechnet unter UEFI 1,3- bis 2-mal so schnell:** Mandelbrot 10,4 statt 13,9 ms,
+  Würfel 1,6 statt 2,4, Voxel 1,8 statt 3,0, See 1,1 statt 2,2. Derselbe Rust-Code, aber für
+  x86-64 übersetzt: Gleitkomma in SSE-Registern statt auf dem x87-Stapel, billige Umwandlungen
+  in ganze Zahlen, doppelt so viele Register. Ein Rest Unsicherheit bleibt, denn ob die Firmware
+  den Kern mit demselben Takt laufen lässt wie unter DOS, verrät der Zeitstempelzähler nicht.
+- **Das Kopieren hängt davon ab, wie viel sich ändert.** Unter DOS kostete es immer 1,8 ms,
+  unter UEFI zwischen nichts und 8,2 ms. Oszilloskop, Spektrum 2D und Demoszene ändern pro Bild
+  nur wenige Pixel; die Kopie fällt praktisch weg, und diese Ansichten laufen zehnmal so schnell.
+  Beim Mandelbrot-Zoom und beim See ändert sich fast jedes Pixel, und dann schreibt das Programm
+  vierfach vergrößert 1 MB statt 64 KB. Die Firmware lässt den Framebuffer ungepuffert (ohne
+  Write-Combining): 8,2 ms für 1 MB sind rund 125 MB/s. Pro Byte ist das zwar dreieinhalbmal so
+  schnell wie der alte VGA-Speicher (64 KB in 1,8 ms), aber es sind 16-mal so viele Bytes.
+  Deshalb ist der See unter UEFI langsamer als unter DOS.
+
+Beim normalen Abspielen schaffen alle Ansichten außer dem Mandelbrot-Zoom die vollen 70 Bilder
+pro Sekunde. Die Spalte 70HZ rechnet dabei wie unter DOS mit ganzen Bildwechseln; ohne
+Strahlrücklauf, auf den die UEFI-Fassung warten könnte, käme der Mandelbrot-Zoom mit knapp
+19 ms pro Bild eher auf gut 50 als auf 38 Bilder pro Sekunde.
+
 ---
 
 ## Anhang: die Messungen
@@ -916,6 +957,34 @@ VOXEL          0.0   6.8   0.2   1.9   0.1  70.1
 LAKE           0.0   6.9   0.2   1.9   0.1  70.1
 DEMO SCENE     0.0   0.1   0.1   1.8   0.1  70.1
 CUBE DRAW: FACES   0.6  MANDELBROT   1.5  FILL   0.2
+```
+
+### Der Haswell unter UEFI: BOOTX64.EFI, HD Audio mit 44,1 kHz, 640 × 480 (Bild zweifach vergrößert)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE  4404  4050     0.2      6      -
+SPECTRUM 2D   5219  5089     0.2      0      -
+SPECTRUM 3D  483.2 394.7     2.1      5      -
+MANDELBROT    53.7  43.8    18.6     15   38.2
+CUBE         230.7 184.7     4.3      6   55.3
+VOXEL        214.6 137.5     4.7      1   52.1
+LAKE         135.0 129.7     7.4      7      -
+DEMO SCENE    5529  2797     0.2      2      -
+SCORE (GEOMETRIC MEAN OF FPS) 620.7
+
+UEFI DETAILS  CPU 3392 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   0.1   0.1   0.0   0.2  70.1
+SPECTRUM 2D    0.0   0.1   0.1   0.0   0.2  70.1
+SPECTRUM 3D    0.0   0.2   0.1   1.8   0.1  70.1
+MANDELBROT     0.0  10.4   0.1   8.2   0.1  37.9
+CUBE           0.0   1.6   0.1   2.6   0.1  70.1
+VOXEL          0.0   1.8   0.1   2.7   0.1  70.1
+LAKE           0.0   1.1   0.1   6.2   0.1  70.1
+DEMO SCENE     0.0   0.0   0.1   0.1   0.1  70.1
+CUBE DRAW: FACES   0.4  MANDELBROT   1.2  FILL   0.1
 ```
 
 Die Grafiken in diesem Dokument erzeugt `python3 tools/bench_charts.py` aus den Messungen 1 bis 7.

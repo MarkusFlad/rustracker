@@ -106,13 +106,17 @@ Unter DOS meldet sich ein Interrupt (Sound Blaster oder Timer 0), wenn ein Block
 Unter UEFI gehören die Interrupts der Firmware. Was ein Programm bekommen kann, ist ein
 *Timer-Event*: Die Firmware ruft eine Funktion des Programms periodisch auf, aus ihrem
 Timer-Interrupt heraus, auf der Prioritätsstufe `TPL_CALLBACK`. Das Programm bittet um alle
-2 ms; wie oft es wirklich kommt, hängt vom Timer der Firmware ab (OVMF: alle 10 ms) und steht
-am Ende in den Meldungen. Die Funktion `tick` macht dasselbe wie Timer 0 unter DOS: Hat der
+2 ms; wie oft es wirklich kommt, hängt vom Timer der Firmware ab und steht am Ende in den
+Meldungen. Bei OVMF sind es 100 Aufrufe pro Sekunde, auf dem Gigabyte-Board des Haswell nur 18:
+Dessen Firmware lässt ihren Timer mit den 18,2 Hz des alten PC-BIOS laufen. Die Funktion `tick` macht dasselbe wie Timer 0 unter DOS: Hat der
 HD-Audio-Strom einen Block verlassen, mischt sie den nächsten hinein (`block_done` aus
 `play.rs`).
 
 Weil ein Timer-Event seltener und unregelmäßiger kommen kann als Timer 0, spielt der Strom unter
-UEFI aus vier Blöcken statt zwei Hälften: 93 ms bei 44,1 kHz. `dos/hda.rs` nimmt die Zahl der
+UEFI aus vier Blöcken statt zwei Hälften: 93 ms bei 44,1 kHz. Auf dem Haswell war das nötig: Mit
+zwei Hälften (46 ms) hätte der Strom zwischen zwei Aufrufen im Abstand von 55 ms alte Daten
+wiederholt; mit vier Blöcken bleiben nach dem Verlassen eines Blocks 70 ms, bis er wieder dran
+ist. `dos/hda.rs` nimmt die Zahl der
 Blöcke von der Plattform (`HDA_BLOCKS`); die Uhr der Anzeige rechnet in `audio_ms` mit beliebig
 vielen Blöcken. Der Renderer hält acht Slots und sucht den zur Uhrzeit passenden, deshalb macht
 der größere Vorlauf beim Mischen nichts aus.
@@ -206,9 +210,31 @@ mkdir -p /tmp/vol/EFI/BOOT && cp uefi/out/BOOTX64.EFI uefi/out/NEON.MOD /tmp/vol
 uefi/out/harness /tmp/vol -c 'x.efi /T8' -a -w /tmp/hda.wav -k '2000:v,4000:v' -o /tmp/bild.ppm
 ```
 
+## Auf dem Haswell
+
+Der erste echte PC war der Core i7-4770 (Haswell, 2013) mit Gigabyte-Board, auf dem auch die
+DOS-Edition läuft. Gestartet über den „UEFI:“-Eintrag im Boot-Menü, spielte das Programm auf
+Anhieb mit Ton:
+
+```
+HD Audio at 00:1B.0 (8086:8C20): codecs 0004, codec 2 (10EC:0899), 44100 Hz, 14<0C<02 1B<0C<02
+Screen 640 x 480 (mode 2 of 5), picture enlarged 2 times, framebuffer at 00000000E0000000
+Stopped after 7832 blocks (HD Audio), timer event 18 times per second.
+```
+
+Der Codec ist derselbe Realtek ALC898 mit denselben Wegen wie unter DOS. Der Benchmark erreicht
+620,7 statt 270,4 unter DOS. Die Ansichten mit wenigen geänderten Pixeln laufen zehnmal so
+schnell, weil die Kopie praktisch wegfällt. Mandelbrot-Zoom und See dagegen bremst der
+Framebuffer, den die Firmware ungepuffert lässt: 8,2 ms für ein vollständig geändertes Bild
+(1 MB). Der Vergleich im Einzelnen steht in [PENTIUM.md](PENTIUM.md#derselbe-haswell-unter-uefi).
+
 ## Grenzen
 
-* Auf einem echten PC ist die UEFI-Edition noch nicht getestet.
+* Die Firmware lässt den Framebuffer ungepuffert. Write-Combining (über die MTRR oder die
+  Seitentabellen) oder breitere Schreibzugriffe würden Mandelbrot-Zoom und See beschleunigen.
+* Die Spalte 70HZ des Benchmarks rechnet wie unter DOS mit ganzen Bildwechseln, obwohl die
+  UEFI-Fassung keinen Strahlrücklauf abwartet; bei Bildern über 14,3 ms unterschätzt sie das
+  normale Abspielen.
 * Secure Boot muss ausgeschaltet sein; das Programm ist nicht signiert.
 * Stürzt das Programm ab, zeigt die Firmware ihre eigene Meldung und bleibt stehen. Anders als
   unter DOS hält dann niemand den HD-Audio-Strom an, und er wiederholt seinen Puffer.

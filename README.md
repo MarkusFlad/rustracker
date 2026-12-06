@@ -452,7 +452,13 @@ Benchmark, `/G` behält den Bildschirmmodus der Firmware (sonst der kleinste mit
 640 × 400, meist 640 × 480 mit zweifach vergrößertem Bild), `/N` spielt ohne Ton. Tasten wie
 in der DOS-Edition, alle Ansichten sind dabei. Secure Boot muss aus sein, das Programm ist nicht
 signiert. Die Kurzanleitung steht in `uefi/README.TXT`, den Aufbau beschreibt
-[docs/UEFI.md](docs/UEFI.md). Auf einem echten PC ist die UEFI-Edition noch nicht getestet.
+[docs/UEFI.md](docs/UEFI.md).
+
+**Auf echter Hardware getestet:** Core i7-4770 (Haswell, 2013) mit Gigabyte-Board, gestartet über den
+„UEFI:“-Eintrag im Boot-Menü, mit Ton über HD Audio (Realtek ALC898). Der Benchmark
+erreicht dort 620,7 statt 270,4 unter DOS: Der Renderer rechnet als x86-64-Code schneller, und Ansichten mit wenigen
+geänderten Pixeln kopieren fast nichts; nur Mandelbrot-Zoom und See bremst der ungepufferte Framebuffer
+([Vergleich](docs/PENTIUM.md#derselbe-haswell-unter-uefi)).
 
 ## Promo-Video
 

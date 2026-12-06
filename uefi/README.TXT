@@ -55,8 +55,12 @@ Requirements
     speakers), 44.1 or 48 kHz. Without it the program plays silently.
   * Secure Boot off.
 
-The project's CI runs it in QEMU with the OVMF firmware and an emulated HD
-Audio controller, and with a test program on Linux that plays the firmware.
+Tested on a Core i7-4770 (Haswell, 2013) with a Gigabyte board, started from
+the "UEFI:" entry of its boot menu: it plays over HD Audio
+(Realtek ALC898) and draws every view but the Mandelbrot zoom at the full 70
+frames per second. The project's CI also runs it in QEMU with the OVMF
+firmware and an emulated HD Audio controller, and with a test program on Linux
+that plays the firmware.
 
 For automatic tests (in RTRACK.CFG or on the command line): /T10 quits after
 10 seconds of playback, /B3 runs the benchmark with 3 seconds per view and
