@@ -5,7 +5,8 @@
 Dieses Dokument erzählt, wie die DOS-Edition des Rustrackers auf einem echten Pentium 133 erst
 lief, dann gemessen und dann Schritt für Schritt schneller wurde. Es beschreibt jede Runde mit
 Messung, Vermutung, Änderung und Ergebnis und hält fest, was wir dabei über den Pentium, über
-Messwerkzeuge und über das Optimieren gelernt haben. Auch die Irrtümer gehören dazu.
+Messwerkzeuge und über das Optimieren gelernt haben. Auch die Irrtümer gehören dazu. Am Ende
+steht ein Vergleich mit einem 17 Jahre jüngeren PC, einem Haswell von 2013.
 
 Wie die DOS-Edition technisch aufgebaut ist (Lader, Protected Mode, Sound Blaster, VGA), steht
 in [DOS.md](DOS.md). Dieses Dokument setzt das nicht voraus, verweist aber an einigen Stellen
@@ -192,7 +193,7 @@ reicht das; das letzte Wort hat der Pentium.
 ## 3. Die Runden
 
 Jede Runde begann mit einem Benchmark auf dem Pentium (nur Runde 6 mit dem Kostenmodell) und
-endete mit einer Änderung, die der nächste Benchmark überprüfte. Die vollständigen Tabellen stehen im [Anhang](#anhang-die-sieben-messungen).
+endete mit einer Änderung, die der nächste Benchmark überprüfte. Die vollständigen Tabellen stehen im [Anhang](#anhang-die-messungen).
 
 ![Wohin die Zeit eines Bildes ging](img/bench-ms.png)
 
@@ -585,6 +586,10 @@ Die folgenden Ideen sind geschätzt, nicht gemessen:
 - **Die langsamen Ansichten** (Mandelbrot, Voxel, See): Beim Würfel stimmte die Annahme nicht,
   sie seien durch ihre eigentliche Rechnung begrenzt (siehe Runde 6). Voxel und See wären mit
   dem Kostenmodell als Nächstes zu untersuchen.
+- **Auf heutigen PCs: der Grafikspeicher.** Dort ist das Kopieren in den VGA-Speicher der
+  größte Posten (siehe Abschnitt 7). Eine Idee, ungetestet: Das Programm läuft im Ring 0 und
+  dürfte die Speicherart für A0000h–BFFFFh über die festen MTRRs auf „Write-Combining“ stellen,
+  sodass die CPU die Schreibzugriffe zu großen Paketen bündelt.
 - **Der Würfel:** Die Mandelbrot-Seite kostet 114 von 183 ms, vor allem durch den festen
   Rechenanteil von 300.000 Iterationen pro Bild. Inzwischen wird die Seite 3,5-mal pro Sekunde
   neu fertig. Ein fester Anteil pro *Sekunde* statt pro Bild, etwa für ein bis zwei neue Bilder
@@ -592,9 +597,70 @@ Die folgenden Ideen sind geschätzt, nicht gemessen:
 
 ---
 
-## Anhang: die sieben Messungen
+## 7. Zum Vergleich: ein Haswell von 2013
 
-Alle Läufe auf demselben Pentium 133 mit Sound Blaster 16, `RTRACK /B`, 15 Sekunden pro Szene.
+Seit es den Betrieb ohne Ton gibt ([DOS.md](DOS.md#ohne-sound-blaster)), läuft die DOS-Edition
+auch auf heutigen PCs, die keinen Sound Blaster mehr haben. Gemessen haben wir auf einem
+**Intel Core i7-4770** (Haswell, 2013): vier Kerne mit acht Threads, 3,4 GHz (mit Turbo bis
+3,9 GHz), 8 MB L3-Cache, unter FreeDOS mit HIMEMX und ohne Speichermanager. Die Musik wird
+dabei genauso gemischt wie mit Ton, nur hört sie niemand; den Takt gibt der Timer des PC. Das
+Programm nutzt einen der acht Threads und nur Befehle, die schon der Pentium kannte: x87 für
+Gleitkomma, nichts von MMX, SSE oder AVX2, die der Prozessor alle hätte.
+
+| Ansicht | Pentium 133 | Core i7-4770 | |
+|---|---|---|---|
+| Oszilloskop | 23,5 | 465,5 | ×20 |
+| Spektrum 2D | 26,6 | 496,6 | ×19 |
+| Spektrum 3D | 24,7 | 433,6 | ×18 |
+| Mandelbrot | 0,94 | 61,4 | ×65 |
+| Würfel | 4,92 | 235,9 | ×48 |
+| Voxel | 3,86 | 111,7 | ×29 |
+| See | 3,30 | 111,2 | ×34 |
+| Demoszene | 42,9 | 502,0 | ×12 |
+| **Gesamtwert** | 8,89 | 234,2 | ×26 |
+
+Der Gesamtwert steigt fast genau um das Verhältnis der Taktfrequenzen (×25). Das ist aber
+Zufall, denn die einzelnen Ansichten verhalten sich ganz verschieden:
+
+- **Die schnellen Ansichten hängen am Grafikspeicher.** Beim Oszilloskop, den Spektren und der
+  Demoszene braucht der Renderer 0,1 bis 0,3 ms pro Bild, das Kopieren in den VGA-Speicher aber
+  1,8 ms, also fast 90 % der Zeit. Auf dem Pentium 133 mit der Tseng ET6000 dauerte dieselbe
+  Kopie nur 0,9 bis 1,2 ms. Die ET6000 war für genau diesen Weg gebaut; bei einem heutigen PC
+  ist der alte VGA-Speicher bei A0000h nur noch ein Weg der Kompatibilität, auf den niemand
+  mehr achtet.
+- **Pro Takt rechnet der Haswell 1,4- bis 3,3-mal so viel.** Rechnet man die Zeiten des
+  Renderers auf gleiche Taktfrequenz um, schafft er beim Würfel 3,3-mal, beim Mandelbrot
+  2,9-mal so viel wie der Pentium: mehrere Befehle pro Takt, Ausführung außerhalb der
+  Reihenfolge, gute Sprungvorhersage, eine Ganzzahl-Multiplikation in 3 statt 9 Takten.
+
+  | Renderer (ms pro Bild) | Pentium 133 | Core i7-4770 | | pro Takt |
+  |---|---|---|---|---|
+  | Mandelbrot | 1034,2 | 14,0 | ×74 | ×2,9 |
+  | Würfel | 182,5 | 2,2 | ×83 | ×3,3 |
+  | Voxel | 247,6 | 6,8 | ×36 | ×1,4 |
+  | See | 282,1 | 6,9 | ×41 | ×1,6 |
+
+- **Voxel und See gewinnen pro Takt am wenigsten.** Beide springen beim Zeichnen durch große
+  Tabellen (Höhen, Farben, das Wellenfeld). Vermutlich bremsen sie die Speicherzugriffe: Ein
+  Zugriff, der nicht im Cache liegt, dauert heute in Nanosekunden etwa so lange wie 1996, in
+  Takten gerechnet also ein Vielfaches.
+- **Der Ton kostet fast nichts mehr:** 0,1 % der Zeit im Interrupt statt 12 %.
+- **Beim normalen Abspielen** (Spalte 70HZ) läuft jede Ansicht mit den vollen 70 Bildern pro
+  Sekunde, außer dem Mandelbrot-Zoom mit knapp 40. Mit seinem festen Rechenanteil kostet ein
+  Bild dort gut 16 ms, mehr als die 14,3 ms von einem Strahlrücklauf zum nächsten; meist wartet
+  es deshalb auf den übernächsten.
+
+Eine Kleinigkeit zur Taktfrequenz: Die Zeile `CPU 3392 MHZ` misst, wie schnell der
+Zeitstempelzähler läuft. Beim Haswell zählt er immer mit der Nennfrequenz (in `/proc/cpuinfo`
+unter Linux an den Merkmalen `constant_tsc` und `nonstop_tsc` zu erkennen), auch wenn der Kern
+im Turbo schneller läuft. Die Millisekunden stimmen trotzdem, denn sie kommen aus demselben
+Zähler, umgerechnet mit dem Timer.
+
+---
+
+## Anhang: die Messungen
+
+Messung 1 bis 7 auf demselben Pentium 133 mit Sound Blaster 16, `RTRACK /B`, 15 Sekunden pro Szene.
 Ab Messung 7 steht unter den Details die Zeile `CUBE DRAW`.
 Bis Runde 3 enthielt die letzte Zeile der Erklärung „as in normal play“, ab Runde 5 den Hinweis
 auf den Mode X; die Zahlen sind gleich gemeint.
@@ -792,4 +858,32 @@ DEMO SCENE     1.6  12.8   7.9   0.9  12.3  33.0
 CUBE DRAW: FACES  48.1  MANDELBROT 113.7  FILL  16.1
 ```
 
-Die Grafiken in diesem Dokument erzeugt `python3 tools/bench_charts.py` aus diesen Zahlen.
+### Der Haswell: Core i7-4770 unter FreeDOS, ohne Ton (Modus 13h)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE 465.5 458.5     2.1      3      -
+SPECTRUM 2D  496.6 494.9     2.0      2      -
+SPECTRUM 3D  433.6 431.3     2.3      2      -
+MANDELBROT    61.4  53.5    16.3      6   22.0
+CUBE         235.9 209.5     4.2      4  126.9
+VOXEL        111.7 110.1     9.0      8   25.5
+LAKE         111.2 110.6     9.0      9      -
+DEMO SCENE   502.0 491.6     2.0      2      -
+SCORE (GEOMETRIC MEAN OF FPS) 234.2
+
+DOS DETAILS  CPU 3392 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   0.2   0.1   1.8   0.1  70.1
+SPECTRUM 2D    0.0   0.1   0.1   1.8   0.1  70.1
+SPECTRUM 3D    0.0   0.3   0.1   1.8   0.1  70.1
+MANDELBROT     0.0  14.0   0.3   1.9   0.1  39.7
+CUBE           0.0   2.2   0.1   1.9   0.1  70.1
+VOXEL          0.0   6.8   0.2   1.9   0.1  70.1
+LAKE           0.0   6.9   0.2   1.9   0.1  70.1
+DEMO SCENE     0.0   0.1   0.1   1.8   0.1  70.1
+CUBE DRAW: FACES   0.6  MANDELBROT   1.5  FILL   0.2
+```
+
+Die Grafiken in diesem Dokument erzeugt `python3 tools/bench_charts.py` aus den Messungen 1 bis 7.

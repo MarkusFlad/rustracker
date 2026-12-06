@@ -57,6 +57,9 @@ Requirements
 Tested on a Pentium 133 with 96 MB RAM, a Hercules Dynamite 128 (PCI, Tseng
 ET6000) and a Sound Blaster 16 under MS-DOS 5.0 and in the MS-DOS mode of
 Windows 98.
+Also tested on a Core i7-4770 (Haswell, 2013) under FreeDOS with HIMEMX, where
+it plays without sound (no Sound Blaster) and draws almost every view at the
+full 70 frames per second.
 
 The program also runs in DOSBox: dosbox -conf dosbox.conf (included).
 

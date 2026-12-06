@@ -371,7 +371,8 @@ auch das BIOS für seine Uhr benutzt):
 
 Auch der Benchmark läuft so, samt Aufschlüsselung, und die Taktfrequenz misst er über den
 Timer. Weil das Mischen auch ohne Ton stattfindet, kosten die Bilder dieselbe Rechenzeit wie
-mit Ton. Getestet ist der Weg in DOSBox ohne Sound Blaster (`sbtype=none`, siehe Testen).
+mit Ton. Getestet ist der Weg in DOSBox ohne Sound Blaster (`sbtype=none`, siehe Testen) und auf einem
+Haswell-PC von 2013.
 
 ### Lautstärke
 
@@ -468,10 +469,17 @@ steht in den Meldungen und in `BENCH.TXT`. In DOSBox gibt es den Zähler nur mit
   * Der erste Aufbau des Sees dauerte so lange, dass das Programm eingefroren wirkte. Seitdem
     werden die Uferfunktionen nur einmal pro Zelle berechnet, und ein Wachhund meldet, falls die
     Hauptschleife wirklich hängt.
-  * Sechs Benchmarks auf diesem Rechner haben die DOS-Edition danach Schritt für Schritt etwa
+  * Sieben Benchmarks auf diesem Rechner haben die DOS-Edition danach Schritt für Schritt gut
     doppelt so schnell gemacht: Ton mit 22 kHz und eine kleinere FFT, Knopfleiste und
-    Seitenleiste nur bei Änderungen, ein Mischer in Festkomma, und ein Versuch mit dem Mode X.
+    Seitenleiste nur bei Änderungen, ein Mischer in Festkomma, ein Versuch mit dem Mode X und
+    zuletzt der Würfel nach Art von Quake 1.
     Die ganze Geschichte mit allen Messungen und Erkenntnissen steht in [PENTIUM.md](PENTIUM.md).
+* **Ein heutiger PC.** Ein Core i7-4770 (Haswell, 2013) unter FreeDOS, ohne Sound Blaster.
+  Nötig waren HIMEMX ohne JEMMEX in der CONFIG.SYS und der Betrieb ohne Ton, den es dafür jetzt
+  gibt.
+  Alle Ansichten laufen mit 70 Bildern pro Sekunde, nur der Mandelbrot-Zoom mit knapp 40. Den
+  Benchmark und was er über den Unterschied zum Pentium zeigt, beschreibt
+  [PENTIUM.md](PENTIUM.md#7-zum-vergleich-ein-haswell-von-2013).
 * **Linux-Testrahmen** (`dos/selftest.asm`, `dos/selftest_check.py`). Derselbe Rust-Code läuft
   als 32-Bit-Linux-Programm: Der Interrupt wird simuliert, Port-Zugriffe tun nichts, die
   Ladeadresse ist 0. Das prüft Mischer, Renderer, Palette und Umrechnung und liefert für jede
