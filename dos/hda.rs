@@ -31,13 +31,19 @@ const RINTCNT: u32 = 0x5A;
 const RIRBCTL: u32 = 0x5C;
 const RIRBSTS: u32 = 0x5D;
 const RIRBSIZE: u32 = 0x5E;
+const INTCTL: u32 = 0x20;
+const INTSTS: u32 = 0x24;
+const WALCLK: u32 = 0x30;
+const SSYNC: u32 = 0x38;
+const DPLBASE: u32 = 0x70;
+const DPUBASE: u32 = 0x74;
 // stream descriptor registers (offsets from the descriptor)
 const SD_CTL: u32 = 0x00;
-const SD_CTL_TAG: u32 = 0x02;
 const SD_STS: u32 = 0x03;
 const SD_LPIB: u32 = 0x04;
 const SD_CBL: u32 = 0x08;
 const SD_LVI: u32 = 0x0C;
+const SD_FIFOS: u32 = 0x10;
 const SD_FMT: u32 = 0x12;
 const SD_BDPL: u32 = 0x18;
 const SD_BDPU: u32 = 0x1C;
@@ -53,6 +59,12 @@ static mut CORB: u32 = 0; // physical addresses in MEM
 static mut RIRB: u32 = 0;
 static mut BDL: u32 = 0;
 static mut BUF: u32 = 0;
+static mut POSBUF: u32 = 0; // DMA position buffer (the controller writes every stream's position)
+static mut SI: u32 = 0; // index of the output stream (input streams count first)
+static mut USE_POSBUF: bool = false; // position from the position buffer instead of LPIB
+static mut PCI_BUS: u32 = 0; // where the controller is (for the diagnosis)
+static mut PCI_DEV: u32 = 0;
+static mut PCI_FN: u32 = 0;
 static mut CMASK: u32 = 0; // ring sizes - 1
 static mut RMASK: u32 = 0;
 static mut WP: u32 = 0; // CORB write pointer
@@ -61,9 +73,11 @@ static mut FAILS: u32 = 0; // commands without answer
 static mut RUNNING: bool = false;
 static mut CODEC: Codec = EMPTY_CODEC;
 static mut PLAN: Plan = EMPTY_PLAN;
-/// CORB (1 KB), RIRB (2 KB), the buffer descriptor list and the sample buffer (two blocks of
-/// 16-bit stereo), each on a 128-byte boundary.
-static mut MEM: [u32; 2880] = [0; 2880];
+/// CORB (1 KB), RIRB (2 KB), the buffer descriptor list, the sample buffer (two blocks of
+/// 16-bit stereo) and the DMA position buffer, each on a 128-byte boundary.
+static mut MEM: [u32; MEM_WORDS] = [0; MEM_WORDS];
+/// Size of `MEM` in 32-bit words.
+const MEM_WORDS: usize = 2944;
 
 unsafe fn r8(off: u32) -> u32 {
     peek8(phys(BAR + off) as *const u8)
@@ -235,7 +249,7 @@ unsafe fn controller_off() {
 unsafe fn layout() {
     let lin = (&raw mut MEM) as u32;
     let mut i = 0;
-    while i < 2880 {
+    while i < MEM_WORDS as u32 {
         poke32((lin + i * 4) as *mut u32, 0);
         i += 1;
     }
@@ -244,6 +258,7 @@ unsafe fn layout() {
     RIRB = a + 1024;
     BDL = a + 3072;
     BUF = a + 3200;
+    POSBUF = BUF + 2 * BLOCK * 4; // 30 streams * 8 bytes at most
 }
 
 unsafe fn log_bdf(bus: u32, dev: u32, f: u32) {
@@ -320,13 +335,26 @@ unsafe fn controller(bus: u32, dev: u32, f: u32, id: u32, vol: u32, vmax: u32) -
         return false;
     }
     BAR = bar & 0xFFFF_FFF0;
+    PCI_BUS = bus;
+    PCI_DEV = dev;
+    PCI_FN = f;
+    let pm = pm_capability();
+    if pm != 0 && pci_read(bus, dev, f, pm + 4) & 3 != 0 {
+        // the controller sleeps (D3): wake it up (D0) and give it 10 ms
+        let c = pci_read(bus, dev, f, pm + 4);
+        pci_write(bus, dev, f, pm + 4, c & 0xFFFF_FFFC);
+        udelay(10_000);
+    }
     // memory window and bus master on (the status bits above stay untouched: 0 = no change)
     let cmd = pci_read(bus, dev, f, 0x04);
     pci_write(bus, dev, f, 0x04, (cmd & 0xFFFF) | 0x06);
     if id & 0xFFFF == 0x8086 {
-        // Intel: traffic class 0 (TCSEL), as Linux does
+        // Intel, as Linux does: traffic class 0 (TCSEL), and snooping on (DEVC bit 11 off),
+        // so that the controller sees what the CPU wrote, even if it is still in the cache
         let t = pci_read(bus, dev, f, 0x44);
         pci_write(bus, dev, f, 0x44, t & 0xFFFF_FFF8);
+        let d = pci_read(bus, dev, f, 0x78);
+        pci_write(bus, dev, f, 0x78, d & 0xFFFF_F7FF);
     }
     if !reset() {
         log(b"does not leave its reset\r\n");
@@ -418,14 +446,16 @@ unsafe fn stream_setup() -> bool {
     if (gcap >> 12) & 15 == 0 {
         return false;
     }
+    SI = iss;
     SD = 0x80 + iss * 0x20;
-    w8(SD + SD_CTL, 0);
+    // the control register as a whole (32 bits, with the status byte on top), as Linux does
+    w32(SD + SD_CTL, 0x1C00_0000);
     wait8(SD + SD_CTL, 2, 0);
-    w8(SD + SD_CTL, 1); // stream reset
+    w32(SD + SD_CTL, 1); // stream reset
     if !wait8(SD + SD_CTL, 1, 1) {
         return false;
     }
-    w8(SD + SD_CTL, 0);
+    w32(SD + SD_CTL, 0);
     if !wait8(SD + SD_CTL, 1, 0) {
         return false;
     }
@@ -439,12 +469,14 @@ unsafe fn stream_setup() -> bool {
         poke32((p + 12) as *mut u32, 0); // no interrupt on completion
         e += 1;
     }
-    w32(SD + SD_BDPL, BDL);
-    w32(SD + SD_BDPU, 0);
+    w32(SD + SD_CTL, (TAG << 20) | 0x1C00_0000);
     w32(SD + SD_CBL, 2 * half);
     w16(SD + SD_LVI, 1);
-    w8(SD + SD_STS, 0x1C);
-    w8(SD + SD_CTL_TAG, TAG << 4);
+    w32(SD + SD_BDPL, BDL);
+    w32(SD + SD_BDPU, 0);
+    // the DMA position buffer: a second way to read where the stream is
+    w32(DPUBASE, 0);
+    w32(DPLBASE, POSBUF | 1);
     true
 }
 
@@ -453,15 +485,112 @@ pub(super) unsafe fn hda_buffer() -> (u32, u32, u32) {
     (PLAN.rate, BUF, BLOCK * 4)
 }
 
-/// Lets the stream run (the buffer is filled).
-pub(super) unsafe fn hda_start() {
-    w8(SD + SD_CTL, 0x02);
+/// Lets the stream run (the buffer is filled) and checks within 20 ms that it moves, in
+/// the position register LPIB or in the DMA position buffer.
+///
+/// # Returns
+/// False if it does not move: then the log gets the controller's registers and the stream
+/// is stopped again.
+pub(super) unsafe fn hda_start() -> bool {
+    w32(SSYNC, 0);
+    w32(SD + SD_CTL, (TAG << 20) | 0x1C00_0000 | 0x1E); // run, interrupt enables as Linux
     RUNNING = true;
+    let mut i = 0;
+    while i < 20 {
+        udelay(1000);
+        if r32(SD + SD_LPIB) != 0 {
+            USE_POSBUF = false;
+            return true;
+        }
+        if posbuf_position() != 0 {
+            USE_POSBUF = true;
+            log(b"HD Audio: position from the DMA position buffer (LPIB stays 0).\r\n");
+            return true;
+        }
+        i += 1;
+    }
+    diagnosis();
+    hda_stop();
+    false
+}
+
+/// Position of the output stream in the DMA position buffer.
+unsafe fn posbuf_position() -> u32 {
+    peek32(phys(POSBUF + SI * 8) as *const u32)
+}
+
+/// One field of the diagnosis: name and value in hex.
+unsafe fn field<const N: usize>(name: &[u8; N], v: u32, digits: u32) {
+    log(name);
+    log_hex(v, digits);
+}
+
+/// Writes the registers that tell why a stream does not move into the log.
+unsafe fn diagnosis() {
+    log(b"HD Audio does not play, the stream does not move:\r\n");
+    field(b" CTL ", r32(SD + SD_CTL), 8);
+    field(b" LPIB ", r32(SD + SD_LPIB), 8);
+    field(b" POS ", posbuf_position(), 8);
+    field(b" CBL ", r32(SD + SD_CBL), 8);
+    field(b" LVI ", r16(SD + SD_LVI), 4);
+    field(b" FMT ", r16(SD + SD_FMT), 4);
+    field(b" FIFOS ", r16(SD + SD_FIFOS), 4);
+    log(b"\r\n");
+    let w0 = r32(WALCLK);
+    udelay(1000);
+    field(b" WALCLK ", w0, 8);
+    field(b">", r32(WALCLK), 8);
+    field(b" GCTL ", r32(GCTL), 8);
+    field(b" INTCTL ", r32(INTCTL), 8);
+    field(b" INTSTS ", r32(INTSTS), 8);
+    field(b" SSYNC ", r32(SSYNC), 8);
+    log(b"\r\n");
+    field(b" PCI ", pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x04), 8);
+    field(b" TCSEL ", pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x44) & 0xFF, 2);
+    field(b" DEVC ", pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x78) & 0xFFFF, 4);
+    field(b" PM D", power_state(), 1);
+    field(b" BDL ", r32(SD + SD_BDPL), 8);
+    field(b" ", peek32(phys(BDL) as *const u32), 8);
+    field(b" ", peek32(phys(BDL + 8) as *const u32), 8);
+    log(b"\r\n");
+}
+
+/// PCI power state of the controller (0 = D0, 3 = D3), 0xF without power management.
+unsafe fn power_state() -> u32 {
+    let pm = pm_capability();
+    if pm == 0 {
+        0xF
+    } else {
+        pci_read(PCI_BUS, PCI_DEV, PCI_FN, pm + 4) & 3
+    }
+}
+
+/// Offset of the power management capability in the configuration space, or 0.
+unsafe fn pm_capability() -> u32 {
+    if (pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x04) >> 16) & 0x10 == 0 {
+        return 0;
+    }
+    let mut p = pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x34) & 0xFC;
+    let mut n = 0;
+    while p != 0 && n < 16 {
+        let c = pci_read(PCI_BUS, PCI_DEV, PCI_FN, p);
+        if c & 0xFF == 1 {
+            return p;
+        }
+        p = (c >> 8) & 0xFC;
+        n += 1;
+    }
+    0
 }
 
 /// Position of the stream in its buffer, in bytes.
 pub(super) unsafe fn hda_position() -> u32 {
-    r32(SD + SD_LPIB) % (2 * BLOCK * 4)
+    let p = if USE_POSBUF {
+        posbuf_position()
+    } else {
+        r32(SD + SD_LPIB)
+    };
+    p % (2 * BLOCK * 4)
 }
 
 /// True if the stream has left half `h` (it plays the other one now), like the Sound
@@ -484,8 +613,9 @@ pub(super) unsafe fn hda_stop() {
     if !HDA {
         return;
     }
-    w8(SD + SD_CTL, 0);
+    w32(SD + SD_CTL, 0x1C00_0000);
     wait8(SD + SD_CTL, 2, 0);
+    w32(DPLBASE, 0);
     controller_off();
     RUNNING = false;
     HDA = false;

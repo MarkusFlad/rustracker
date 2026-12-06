@@ -384,9 +384,13 @@ Der Datenstrom ist ein Puffer aus zwei Hälften wie beim Sound Blaster, beschrie
 Liste mit zwei Einträgen, die der Controller immer wieder per DMA liest. Seinen Interrupt
 braucht das Programm nicht; das erspart die Suche, auf welchem Interrupt er unter DOS landet.
 Stattdessen meldet sich der Timer 0 viermal pro Block (alle 5,8 ms), und `rust_irq` schaut nach,
-ob der Controller die Hälfte verlassen hat, die er gerade spielte (Register `LPIB`). Wenn ja,
-mischt es den nächsten Block hinein. Die Position im Puffer ist auch die Uhr der Anzeige, so
-genau wie sonst der DMA-Zähler des Sound Blasters.
+ob der Controller die Hälfte verlassen hat, die er gerade spielte. Wenn ja, mischt es den
+nächsten Block hinein. Die Position im Puffer ist auch die Uhr der Anzeige, so genau wie sonst
+der DMA-Zähler des Sound Blasters. Sie steht im Register `LPIB` des Datenstroms und zusätzlich
+im DMA-Positionspuffer, in den der Controller die Positionen aller Datenströme schreibt; das
+Programm nimmt, was sich nach dem Start bewegt. Bewegt sich innerhalb von 20 ms keines von
+beiden, schreibt es die wichtigsten Register des Controllers in die Meldungen und spielt ohne
+Ton weiter.
 
 Die Lautstärke regelt der Verstärker auf dem Weg, der dem DAC am nächsten liegt; beim Realtek
 ALC898 ist das der Mischer 0Ch mit 0,75 dB pro Stufe. Das Programm startet bei −12 dB, weil

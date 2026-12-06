@@ -1503,8 +1503,12 @@ unsafe fn timer_start() {
     fill_half(0);
     fill_half(1);
     NEXT_HALF = 0;
-    if HDA {
-        hda_start();
+    if HDA && !hda_start() {
+        // the stream does not move: the pictures go on without sound, clocked by the timer
+        log(b"Playing without sound.\r\n");
+        SILENT = true;
+        MIXER = MIX_NONE;
+        PIT_DIV = pit_divisor(SB.rate);
     }
     outb(0x43, 0x34); // timer 0, low then high byte, mode 2 (rate generator)
     outb(0x40, PIT_DIV & 0xFF);
