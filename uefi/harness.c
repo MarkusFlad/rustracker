@@ -30,7 +30,9 @@
  *                 controller at 01:00.1 whose codec does not answer; both with PCI I/O,
  *                 and DMA protection: the Intel controller reaches only memory mapped for it
  *     -M EVENTS   a mouse: ms:dx,dy,button[,wheel];... (counts as from the firmware, button
- *                 1 down, 0 up); the console's handle gets the combined pointer as with EDK2
+ *                 1 down, 0 up), 8 counts per mm; the console's handle gets the combined
+ *                 pointer as with EDK2, at 65536 counts per mm, movements converted to it
+ *     -j          the mouse only through the combined pointer (as if plugged in later)
  *     -X EVENTS   a touchscreen instead: ms:x,y,touch;... (positions 0 to 4095 across the
  *                 screen, touch 1 or 0)
  *     -S MS       expect silence from MS on (a click paused the song)
@@ -691,7 +693,9 @@ static long silence_ms = -1;
 static int m_dx, m_dy, m_dz, m_left, m_changed, m_presses;
 static int touch_on, t_x, t_y; /* -X: a touchscreen, its last position */
 typedef struct { uint64_t rx, ry, rz; uint8_t left, right; } PointerMode;
-static PointerMode pointer_mode = {8, 8, 0, 1, 1};
+static PointerMode pointer_mode = {8, 8, 1, 1, 1};
+static PointerMode combined_mode = {65536, 65536, 65536, 1, 1};
+static int combined_only;  /* -j */
 typedef struct { int32_t dx, dy, dz; uint8_t left, right; } PointerState;
 static void mouse_advance(void) {
     while (next_mev < n_mev && (now_us() - t_start) / 1000 >= mev[next_mev].ms) {
@@ -714,6 +718,13 @@ static STATUS EFIAPI sp_get_state(void *p, PointerState *st) {
     return OK;
 }
 static struct { void *reset, *get_state, *wait; PointerMode *mode; } pointer = {(void *)sp_reset, (void *)sp_get_state, 0, &pointer_mode};
+/* EDK2's ConSplitter: each device's movement times 65536 over the device's resolution */
+static STATUS EFIAPI combined_get_state(void *p, PointerState *st) {
+    STATUS r = sp_get_state(p, st);
+    if (r == OK) st->dx = st->dx * 65536 / 8, st->dy = st->dy * 65536 / 8, st->dz = st->dz * 65536;
+    return r;
+}
+static struct { void *reset, *get_state, *wait; PointerMode *mode; } combined = {(void *)sp_reset, (void *)combined_get_state, 0, &combined_mode};
 
 /* -X: the same events as positions of a touchscreen (absolute pointer) */
 static const Guid ABSOLUTE_POINTER_GUID = {0x8D59D32B, 0xC655, 0x4AE9, {0x9B, 0x15, 0xF2, 0x59, 0x04, 0x99, 0x2A, 0x43}};
@@ -939,7 +950,7 @@ static STATUS EFIAPI locate_handle_buffer(uint32_t type, const Guid *g, void *ke
         *buf = malloc(2 * sizeof(void *)); /* as EDK2: the combined pointer and the mouse */
         (*buf)[0] = CI_HANDLE;
         (*buf)[1] = MOUSE_HANDLE;
-        *n = 2;
+        *n = combined_only ? 1 : 2;
         return OK;
     }
     if (!laptop || type != 2 || memcmp(g, &PCI_IO_GUID, 16)) return E_NOT_FOUND;
@@ -952,7 +963,7 @@ static STATUS EFIAPI locate_handle_buffer(uint32_t type, const Guid *g, void *ke
 
 static STATUS EFIAPI handle_protocol(void *h, const Guid *g, void **out) {
     if (mouse_on && !touch_on && (h == CI_HANDLE || h == MOUSE_HANDLE) && !memcmp(g, &SIMPLE_POINTER_GUID, 16)) {
-        *out = &pointer;
+        *out = h == CI_HANDLE ? (void *)&combined : (void *)&pointer;
         return OK;
     }
     if (touch_on && (h == CI_HANDLE || h == MOUSE_HANDLE) && !memcmp(g, &ABSOLUTE_POINTER_GUID, 16)) {
@@ -979,8 +990,9 @@ static void report(STATUS status) {
     if (mouse_on) {
         char want[64];
         printf(" (mouse: %d presses)", m_presses);
-        if (!strstr(console, touch_on ? "Pointer devices from the firmware: 0 relative (mouse), 1 absolute (touch)" : "Pointer devices from the firmware: 1 relative (mouse), 0 absolute (touch)")) fail("the mouse was not found");
-        snprintf(want, sizeof want, "Mouse: %d click%s.", m_presses, m_presses == 1 ? "" : "s");
+        if (!strstr(console, combined_only ? "No pointer device from the firmware yet" : touch_on ? "Pointer devices from the firmware: 0 relative (mouse), 1 absolute (touch)" : "Pointer devices from the firmware: 1 relative (mouse), 0 absolute (touch)")) fail("the mouse was not found");
+        if (!touch_on && !strstr(console, combined_only ? "Mice through the combined pointer, counts per mm 65536/65536/65536" : "Mice one by one, counts per mm 8/8/1")) fail("the mouse was not read the right way");
+        snprintf(want, sizeof want, "Mouse: %d click%s, largest step", m_presses, m_presses == 1 ? "" : "s");
         if (status == 0 && !strstr(console, want)) fail("not every press of the button counted as a click");
         int wheel = 0;
         for (int i = 0; i < next_mev && !touch_on; i++) wheel += mev[i].dz;
@@ -1067,6 +1079,7 @@ int main(int argc, char **argv) {
         }
         else if (!strcmp(a, "-S")) silence_ms = atol(v), i++;
         else if (!strcmp(a, "-C")) expect_cursor = 1;
+        else if (!strcmp(a, "-j")) combined_only = 1;
         else if (!strcmp(a, "-a")) hda_setup(0);
         else if (!strcmp(a, "-A")) hda_setup(1);
         else if (!strcmp(a, "-u")) uc_over_fb = 1;

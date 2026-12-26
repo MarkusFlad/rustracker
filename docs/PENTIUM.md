@@ -739,8 +739,11 @@ Ansicht auf höchstens 5 % gleich; die Tabellen zeigen den ersten. Alle Gesamtwe
 | Core i7-4770 | UEFI, erste Fassung | 320 × 200, zweifach vergrößert | 620,7 |
 | Core i7-4770 | UEFI | 1920 × 1080 | 109,5 |
 | Core Ultra 9 275HX (2025) | UEFI | 1920 × 1080 | 247,1 |
+| Core i5-3210M (2012), HP-Laptop | UEFI | 1024 × 768 | 130,3 |
 
-Vergleichen lassen sich nur Zeilen mit derselben Bildgröße. In Full HD ist der Laptop gut
+Vergleichen lassen sich nur Zeilen mit derselben Bildgröße. Die Firmware des HP-Laptops bietet
+nur 1024 × 768 an. Ungefähr vergleichbar wären alle drei UEFI-Rechner mit `/L`: Dann rechnet der
+Renderer überall in 320 × 200, nur das Vergrößern und Kopieren hängt noch vom Bildschirm ab. In Full HD ist der Laptop gut
 doppelt so schnell wie der Haswell, in jeder Ansicht zwischen dem 2,0- und dem 2,6-fachen:
 
 | Ansicht | Core i7-4770 | Core Ultra 9 275HX | |
@@ -1025,6 +1028,34 @@ VOXEL          0.0   6.2   0.7   1.1   0.1  70.1
 LAKE           0.0   3.9   0.7   1.2   0.1  70.1
 DEMO SCENE     0.0   0.5   0.8   0.4   0.1  70.1
 CUBE DRAW: FACES   0.8  MANDELBROT   3.2  FILL   1.3
+```
+
+### Der HP-Laptop unter UEFI in 1024 × 768 (Core i5-3210M)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  1024 X 768
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE 315.6 268.4     3.2      7      -
+SPECTRUM 2D  248.5 242.0     4.0      4      -
+SPECTRUM 3D  210.2 205.9     4.8      5      -
+MANDELBROT    33.9  30.9    29.5     33   8.13
+CUBE          56.4  51.7    17.7     15   14.9
+VOXEL         58.6  53.6    17.1     26   5.80
+LAKE         111.4 109.2     9.0      8      -
+DEMO SCENE   402.8 367.7     2.5      3      -
+SCORE (GEOMETRIC MEAN OF FPS) 130.3
+
+UEFI DETAILS  CPU 2494 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   1.7   1.2   0.3   0.3  70.1
+SPECTRUM 2D    0.0   2.6   1.2   0.2   0.3  70.1
+SPECTRUM 3D    0.0   2.6   1.0   1.1   0.2  70.1
+MANDELBROT     0.0  25.2   0.8   3.4   0.3  33.9
+CUBE           0.1  14.6   1.0   2.1   0.3  55.8
+VOXEL          0.0  14.1   1.0   1.9   0.3  58.3
+LAKE           0.0   5.7   0.9   2.3   0.3  70.1
+DEMO SCENE     0.0   0.6   1.1   0.7   0.3  70.1
+CUBE DRAW: FACES   2.5  MANDELBROT   9.9  FILL   1.9
 ```
 
 ### Der Pentium 133 nach der Aufteilung in `dos/dos.rs` und `dos/play.rs` (Modus 13h)

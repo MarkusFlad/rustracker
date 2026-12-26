@@ -451,7 +451,15 @@ struct SimplePointer {
     reset: extern "efiapi" fn(*mut SimplePointer, u8) -> Status,
     get_state: extern "efiapi" fn(*mut SimplePointer, *mut PointerState) -> Status,
     wait_for_input: usize,
-    mode: usize,
+    mode: *const SimplePointerMode,
+}
+
+/// Counts per millimetre in x, y and z (the wheel; 0: no such axis), and which buttons exist.
+#[repr(C)]
+struct SimplePointerMode {
+    res: [u64; 3],
+    left: u8,
+    right: u8,
 }
 
 /// Movement since the last call in counts (z: the wheel), and the buttons now.
@@ -627,8 +635,16 @@ static mut DEVICES: usize = 0;
 /// Buttons held down: one bit per polled device (mice from bit 0, touch from bit 8).
 static mut HELD: u32 = 0;
 static mut CLICKS: u32 = 0;
+/// For every polled mouse: screen pixels per count in x and y, wheel steps per count.
+static mut MICE_F: [f64; 3 * MICE_N] = [1.0; 3 * MICE_N];
+/// The mice come through the firmware's combined pointer (none had a handle of its own).
+static mut MICE_COMBINED: bool = false;
+/// The largest movement one call reported, in counts (for the log).
+static mut STEP_MAX: i32 = 0;
+/// Wheel movement not yet a whole step.
 /// Wheel steps not yet turned into volume keys.
 static mut WHEEL: i32 = 0;
+static mut WHEEL_PART: f64 = 0.0;
 /// The mouse pointer in frame pixels, the time stamp of its last movement, and where it is
 /// on the screen (`CUR_ON`: drawn).
 static mut CUR_X: f64 = 0.0;
@@ -663,9 +679,11 @@ X.....XooX..\
 ......XooX..\
 .......XX...";
 
-/// Finds the firmware's pointer devices and writes them into the log. The firmware usually
-/// combines all of them in one pointer on the console's input handle (also mice plugged in
-/// later); the program takes that one, else up to four devices of each kind.
+/// Finds the firmware's pointer devices and writes them into the log. The program reads up to
+/// four devices of each kind, each through its own protocol. The firmware usually also
+/// combines all of them in one pointer on the console's input handle, including mice plugged
+/// in later; that one it takes only if no device has a protocol of its own (yet), because it
+/// converts every movement to its own resolution (see [`per_count`]).
 unsafe fn mouse_init() {
     N_MICE = 0;
     N_TOUCH = 0;
@@ -687,15 +705,64 @@ unsafe fn mouse_init() {
     CUR_X = (FRAME_W / 2) as f64;
     CUR_Y = (FRAME_H / 2) as f64;
     if n + t == 0 {
-        log(b"No pointer device from the firmware (mouse, touchpad, touchscreen)\r\n");
-        return;
+        log(b"No pointer device from the firmware yet (mouse, touchpad, touchscreen)\r\n");
+    } else {
+        log(b"Pointer devices from the firmware: ");
+        log_dec(n as u32);
+        log(b" relative (mouse), ");
+        log_dec(t as u32);
+        log(b" absolute (touch)\r\n");
+        CUR_T = rt_tsc(); // show the pointer for a moment
     }
-    log(b"Pointer devices from the firmware: ");
-    log_dec(n as u32);
-    log(b" relative (mouse), ");
-    log_dec(t as u32);
-    log(b" absolute (touch)\r\n");
-    CUR_T = rt_tsc(); // show the pointer for a moment
+    if N_MICE > 0 {
+        if MICE_COMBINED {
+            log(b"Mice through the combined pointer");
+        } else {
+            log(b"Mice one by one");
+        }
+        log(b", counts per mm ");
+        i = 0;
+        while i < N_MICE {
+            let m = (*(MICE[i] as *mut SimplePointer)).mode;
+            if i > 0 {
+                log(b", ");
+            }
+            log_dec((*m).res[0] as u32);
+            log(b"/");
+            log_dec((*m).res[1] as u32);
+            log(b"/");
+            log_dec((*m).res[2] as u32);
+            MICE_F[3 * i] = per_count((*m).res[0]);
+            MICE_F[3 * i + 1] = per_count((*m).res[1]);
+            MICE_F[3 * i + 2] = per_step((*m).res[2]);
+            i += 1;
+        }
+        log(b" (x/y/wheel)\r\n");
+    }
+}
+
+/// Screen pixels per count for an axis with `res` counts per millimetre. Devices report
+/// what their sensor counted, with some small nominal resolution, and the program moves one
+/// pixel per count, as operating systems do without acceleration. The combined pointer of
+/// EDK2 (and of firmware built on it) reports 65536 counts per millimetre and multiplies
+/// every device's movement by 65536 over the device's resolution: one count of a mouse at
+/// resolution 8 becomes 8192. A resolution of 1024 or more is taken for such a conversion
+/// and undone (as if the device had resolution 8).
+fn per_count(res: u64) -> f64 {
+    if res >= 1024 {
+        8.0 / res as f64
+    } else {
+        1.0
+    }
+}
+
+/// Wheel steps per count: one per count, but the combined pointer turns a step into 65536.
+fn per_step(res: u64) -> f64 {
+    if res >= 1024 {
+        1.0 / res as f64
+    } else {
+        1.0
+    }
 }
 
 /// Collects the protocols `guid` (simple pointer if `simple`, else absolute) into MICE or
@@ -714,7 +781,7 @@ unsafe fn pointers(guid: *const Guid, simple: bool) -> usize {
     }
     let mut devices = 0;
     let mut list = [0usize; MICE_N];
-    let mut k = 0;
+    let mut k: usize = 0;
     let mut i = 0;
     while i < n {
         let h = *((handles + i * 8) as *const usize);
@@ -729,9 +796,12 @@ unsafe fn pointers(guid: *const Guid, simple: bool) -> usize {
         i += 1;
     }
     ((*BS).free_pool)(handles);
-    if combined != 0 {
+    if k == 0 && combined != 0 {
         list[0] = combined;
         k = 1;
+        if simple {
+            MICE_COMBINED = true;
+        }
     }
     i = 0;
     while i < k {
@@ -769,11 +839,25 @@ unsafe fn next_click() -> i32 {
         };
         if ((*p).get_state)(p, &mut st) == 0 {
             if st.dx != 0 || st.dy != 0 {
-                CUR_X += st.dx as f64 / SCALE as f64;
-                CUR_Y += st.dy as f64 / SCALE as f64;
+                CUR_X += st.dx as f64 * MICE_F[3 * i] / SCALE as f64;
+                CUR_Y += st.dy as f64 * MICE_F[3 * i + 1] / SCALE as f64;
                 moved = true;
+                let a = if st.dx < 0 { 0 - st.dx } else { st.dx };
+                let b = if st.dy < 0 { 0 - st.dy } else { st.dy };
+                STEP_MAX = if a > STEP_MAX { a } else { STEP_MAX };
+                STEP_MAX = if b > STEP_MAX { b } else { STEP_MAX };
             }
-            WHEEL += st.dz;
+            if st.dz != 0 {
+                WHEEL_PART += st.dz as f64 * MICE_F[3 * i + 2];
+                while WHEEL_PART >= 1.0 {
+                    WHEEL += 1;
+                    WHEEL_PART -= 1.0;
+                }
+                while WHEEL_PART <= -1.0 {
+                    WHEEL -= 1;
+                    WHEEL_PART += 1.0;
+                }
+            }
             click = held(i, st.left != 0) || click;
         }
         i += 1;
@@ -846,7 +930,10 @@ unsafe fn held(bit: usize, down: bool) -> bool {
 /// parts of the lines under its old and its new place as changed, so that [`show_row`]
 /// draws them again, with the arrow over the frame.
 unsafe fn cursor_rows(bench: u32) {
-    let on = DEVICES > 0 && bench != 1 && rt_tsc() - CUR_T < CUR_HIDE_MS * TSC_MS;
+    let on = N_MICE + N_TOUCH > 0
+        && CUR_T > 0.0
+        && bench != 1
+        && rt_tsc() - CUR_T < CUR_HIDE_MS * TSC_MS;
     let x = CUR_X as i32;
     let y = CUR_Y as i32;
     if on == CUR_ON && (!on || (x == CUR_SX && y == CUR_SY)) {
@@ -2118,14 +2205,16 @@ pub extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
             0
         });
         log(b" times per second.\r\n");
-        if DEVICES > 0 {
+        if N_MICE + N_TOUCH > 0 {
             log(b"Mouse: ");
             log_dec(CLICKS);
             if CLICKS == 1 {
-                log(b" click.\r\n");
+                log(b" click, largest step ");
             } else {
-                log(b" clicks.\r\n");
+                log(b" clicks, largest step ");
             }
+            log_dec(STEP_MAX as u32);
+            log(b" counts.\r\n");
         }
         log_bench();
         log(b"Bye!\r\n");

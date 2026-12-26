@@ -290,17 +290,28 @@ ebenfalls die Lautstärke.
 
 Die Maus kommt ebenfalls von der Firmware. UEFI kennt dafür zwei Protokolle: das
 `EFI_SIMPLE_POINTER_PROTOCOL` für Mäuse und Touchpads, die Bewegungen melden, und das
-`EFI_ABSOLUTE_POINTER_PROTOCOL` für Touchscreens und Touchpads, die Positionen melden. Die
-Firmware fasst meist alle Geräte einer Art in einem Zeiger auf dem Handle der Konsoleneingabe
-zusammen, auch Mäuse, die erst später eingesteckt werden. Diesen nimmt das Programm, sonst bis
-zu vier Geräte jeder Art. Wie viele es gibt, steht im Log:
+`EFI_ABSOLUTE_POINTER_PROTOCOL` für Touchscreens und Touchpads, die Positionen melden. Das
+Programm liest bis zu vier Geräte jeder Art, jedes über sein eigenes Protokoll. Was es
+gefunden hat, steht im Log, mit der Auflösung jeder Maus in Zählern pro Millimeter (x, y,
+Rad):
 
 ```
 Pointer devices from the firmware: 1 relative (mouse), 0 absolute (touch)
+Mice one by one, counts per mm 8/8/1 (x/y/wheel)
 ```
 
-oder `No pointer device from the firmware (mouse, touchpad, touchscreen)`. Am Ende folgt
-`Mouse: 3 clicks.`
+oder `No pointer device from the firmware yet (mouse, touchpad, touchscreen)`. Am Ende folgt
+`Mouse: 3 clicks, largest step 41 counts.`, die größte Bewegung, die ein einzelner Aufruf
+gemeldet hat.
+
+Außerdem fasst die Firmware meist alle Geräte einer Art in einem Zeiger auf dem Handle der
+Konsoleneingabe zusammen, auch Mäuse, die erst später eingesteckt werden. Den nimmt das
+Programm nur, wenn beim Start kein Gerät ein eigenes Protokoll hat (`Mice through the combined
+pointer`), denn er rechnet um: Bei EDK2 und bei Firmware, die darauf aufbaut, meldet er 65536
+Zähler pro Millimeter und multipliziert jede Bewegung mit 65536 durch die Auflösung des Geräts.
+Ein Zähler einer Maus mit der Auflösung 8 wird so zu 8192. Ab einer Auflösung von 1024 nimmt das
+Programm deshalb eine solche Umrechnung an und macht sie rückgängig, als hätte das Gerät die
+Auflösung 8; für das Rad ebenso.
 
 `next_click` fragt die Geräte einmal pro Bild ab. Eine Bewegung um einen Zähler der Maus
 verschiebt den Zeiger um ein Pixel des Bildschirms, wie bei Betriebssystemen ohne
@@ -356,7 +367,9 @@ auf dem MSI-Laptop: als Intel 7F50 auf 80:1F.3 mit Klasse 0401h und Registern ob
 und davor auf 01:00.1 ein NVIDIA-Controller, dessen Codec nicht antwortet. Beide gibt es auch
 als PCI I/O, und der Intel-Controller erreicht wie dort nur Speicher, den das Programm für ihn
 freigegeben hat; alles andere gilt als gesperrt. Mit `-M` kommt eine Maus dazu, deren
-Bewegungen, Tasten und Radschritte nach Fahrplan kommen, mit `-X` stattdessen ein Touchscreen.
+Bewegungen, Tasten und Radschritte nach Fahrplan kommen, dazu wie bei EDK2 der umrechnende
+gemeinsame Zeiger der Konsole; `-j` lässt die Maus nur über diesen kommen. Mit `-X` kommt
+stattdessen ein Touchscreen.
 `-S` erwartet Stille ab einem Zeitpunkt (ein Klick hat auf Pause geschaltet), `-C` den Pfeil im
 letzten Bild an der Stelle, an die der Fahrplan ihn gebracht hat. Sein Ausgabestrom „spielt“ den Puffer in
 Echtzeit ab, schreibt ihn auf Wunsch als WAV und zählt Blöcke, die zweimal unverändert
@@ -369,8 +382,8 @@ ohne dynamisches Clock-Gating aus dem Reset kam, dass kein DMA außerhalb der fr
 Puffer lag und dass am Ende jede Freigabe zurückgegeben ist, mit Maus, dass jeder Druck auf die
 Taste als Klick gezählt wurde und das Rad die Lautstärke in die richtige Richtung verstellt hat.
 In der CI fährt die Maus in die Ecke, dann auf den Pausenknopf, klickt nach 1,5 Sekunden und
-dreht das Rad zwei Schritte zurück; der Touchscreen tippt dasselbe in 320 × 200, vergrößert und
-nur mit `Blt`. Was er abspielt, korreliert mit dem nativen
+dreht das Rad zwei Schritte zurück, einmal über ihr eigenes Protokoll und einmal nur über den
+gemeinsamen Zeiger; der Touchscreen tippt dasselbe in 320 × 200, vergrößert und nur mit `Blt`. Was er abspielt, korreliert mit dem nativen
 Gleitkomma-Rendern des Songs zu 0,9995.
 
 **QEMU mit OVMF (`uefi/qemu_test.sh`, nur in der CI).** Die CI startet `BOOTX64.EFI` von einem
@@ -570,6 +583,37 @@ Kerns; wie schnell der Kern unter der Firmware wirklich lief, sagt der Benchmark
 Timer-Event kam 491-mal pro Sekunde, fast so oft wie erbeten (alle 2 ms), beim Haswell
 18-mal. Der Vergleich mit dem Pentium 133 und dem Haswell steht in
 [PENTIUM.md](PENTIUM.md#ein-laptop-von-2025).
+
+## Auf dem alten HP-Laptop
+
+Der vierte echte PC war ein HP-Laptop von 2012 mit **Core i5-3210M** (Ivy Bridge, zwei Kerne mit
+je zwei Threads, 2,5 GHz, im Turbo 3,1 GHz, 3 MB L3-Cache). Seine Firmware bot nur einen
+Bildschirmmodus an, 1024 × 768; darin zeichnete das Programm, mit Write-Combining über die
+Seitenattribute. Der Ton kam über den HD-Audio-Controller des Chipsatzes (8086:1E20) und einen
+Codec von IDT (111D:7605), auch hier mit `DMA through PCI I/O`; das Timer-Event kam wie beim
+Haswell nur 18-mal pro Sekunde:
+
+```
+HD Audio at 00:1B.0 (8086:1E20): DMA through PCI I/O, codecs 000B, codec 0 (111D:7605), 44100 Hz, 0A<13 0B<13 0D<13
+Screen 1024 x 768 (mode 0 of 1), picture 1024 x 768 enlarged 1 times, framebuffer at 00000000C0000000
+Framebuffer write-combining (page attributes, 4 MB)
+Pointer devices from the firmware: 2 relative (mouse), 0 absolute (touch)
+Stopped after 802 blocks (HD Audio), timer event 18 times per second.
+Mouse: 2 clicks.
+```
+
+Die Maus ließ sich hier nicht benutzen, obwohl die Firmware zwei Geräte meldete und zwei Klicks
+ankamen; auf dem Haswell ging sie. Die Fassung damals las die Mäuse über den gemeinsamen Zeiger
+der Konsole und nahm seine Zähler eins zu eins. Rechnet er wie bei EDK2 auf 65536 Zähler pro
+Millimeter um, springt der Pfeil schon bei der kleinsten Bewegung an den Rand. Seitdem liest das
+Programm die Geräte einzeln und macht die Umrechnung rückgängig, wo sie doch nötig ist (siehe
+[Tastatur, Maus und Dateien](#tastatur-maus-und-dateien)); im Testrahmen scheitert die alte
+Fassung mit `-j` genau so. Ob das auf dem HP die Ursache war, zeigt der nächste Lauf mit den
+Auflösungen und dem größten Schritt im Log.
+
+Der Benchmark kam in 1024 × 768 auf 130,3. Mit den anderen Rechnern lässt sich das nicht direkt
+vergleichen, weil sie in Full HD gemessen sind, mit 2,6-mal so vielen Pixeln (mehr in
+[PENTIUM.md](PENTIUM.md#ein-laptop-von-2025)).
 
 ## Grenzen
 
