@@ -96,6 +96,18 @@
   <p>Optionen (in <code>RTRACK.CFG</code> neben <code>BOOTX64.EFI</code> oder auf der Kommandozeile der UEFI-Shell):
      <code>/B</code> Benchmark, <code>/G</code> Bildschirmmodus der Firmware behalten, <code>/L</code> 320×200 wie unter DOS, <code>/N</code> ohne Ton, <code>/U</code> Framebuffer ungepuffert,
      dazu ein Song-Name. Wie die UEFI-Edition gebaut ist: <a href="https://github.com/MarkusFlad/rustracker/blob/main/docs/UEFI.md">docs/UEFI.md</a>.</p>
+  <h2 id="linux">Linux: derselbe Renderer in einem X11-Fenster</h2>
+  <p>Unter Linux läuft der Rustracker nativ: derselbe Renderer wie in der Framebuffer-Edition, in einem
+     X11-Fenster (auch unter XWayland), der Ton über ALSA und damit auch über PipeWire. Das Programm braucht
+     keine Bibliotheken: Das X11-Protokoll spricht es selbst über den Socket des Displays, und
+     <code>libasound.so.2</code> lädt es beim Start; ohne sie spielt es stumm. Auspacken und
+     <code>./rustracker</code> starten, mit einem eigenen Song als Argument.</p>
+  <a class="dl" href="rustracker-linux.tar.gz">⬇ rustracker-linux.tar.gz</a>
+  <span style="color:#6fa883">rustracker (x86-64), README-LINUX.TXT</span>
+  <div class="big">
+    <figure><img src="linux-xvfb.png" alt="Die Linux-Edition in Xvfb" onerror="this.parentNode.style.display='none'"><figcaption>In Xvfb während des Tests der CI: 1280 × 800</figcaption></figure>
+  </div>
+  <p>Wie die Linux-Edition gebaut ist: <a href="https://github.com/MarkusFlad/rustracker/blob/main/docs/LINUX.md">docs/LINUX.md</a>.</p>
   <p>Eine Einbettung mit js-dos (DOSBox im Browser) haben wir versucht: dessen Emulator stürzt schon an der
      DOS-Eingabeaufforderung ab, unabhängig vom Rustracker. Deshalb hier Bilder statt Emulator.</p>
 </main>

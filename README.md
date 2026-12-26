@@ -13,6 +13,7 @@ kompiliert und spielt im Browser über ein AudioWorklet ab. Dazu gibt es ein Osz
 - [▶ Promo-Video](https://markusflad.github.io/rustracker/video/): gut eine Minute Rustracker, gerendert vom Rustracker selbst
 - [▶ DOS-Edition](https://markusflad.github.io/rustracker/dos/): derselbe Rust-Code für Pentium, VGA 320×200 und Sound Blaster, mit Screenshots aus DOSBox und der ZIP für einen echten PC oder DOSBox
 - [▶ UEFI-Edition](https://markusflad.github.io/rustracker/dos/#uefi): das DOS-Programm als `BOOTX64.EFI` für heutige PCs, die kein DOS mehr starten, zum Booten vom USB-Stick
+- [▶ Linux-Edition](https://markusflad.github.io/rustracker/dos/#linux): der Renderer der Framebuffer-Edition nativ in einem X11-Fenster, mit Ton über ALSA, ohne Bibliotheken
 
 [![Promo-Video](https://markusflad.github.io/rustracker/video/rustracker_thumbnail.jpg)](https://markusflad.github.io/rustracker/video/)
 
@@ -97,6 +98,8 @@ cargo run --release --bin fbshot -- www/drozerix_-_neon_techno.mod /tmp/frames 1
 - [docs/UEFI.md](docs/UEFI.md): wie dasselbe Programm ohne DOS von der UEFI-Firmware startet
   (Timer-Event, GOP, Framebuffer mit Aperture und GTT, Write-Combining, Tastatur, Dateien) und wie
   wir es ohne echten PC testen.
+- [docs/LINUX.md](docs/LINUX.md): die Linux-Edition: X11 von Hand über den Socket (Xauthority,
+  Fenster, MIT-SHM), Ton über ALSA und wie wir sie in Xvfb testen.
 
 Jede öffentliche Funktion ist mit Zweck, Argumenten und Rückgabewert dokumentiert (die CI
 bricht ab, wenn etwas fehlt). Als HTML ansehen:
@@ -345,8 +348,9 @@ Edition fragt Rust nach der Szene (`vis_bench_tick`, `vis_bench_view`) und zeich
 | **Songs** | Erzeugt die beiden eigenen Songs neu aus `songs/*.py` und prüft, dass der Rust-Player sie abspielt |
 | **Video** | Nicht bei Pull Requests: rendert das Promo-Video mit `tools/promo/make_video.sh` (siehe unten) und stellt es als Artefakt `video` bereit |
 | **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (Full HD ohne Ton; wie auf dem Haswell mit HD Audio, Firmware-Timer von 18 Hz und belegtem MTRR; wie auf dem MSI-Laptop mit einem stummen NVIDIA-Controller vor Intels Controller mit DSP und Registern über 4 GB; 320 × 200 nur mit `Blt`; 4K-Schirm; Seitentabellen mit 1-GB-, 2-MB- und 4-KB-Seiten oder ohne; eine Maus (auch nur über den umrechnenden gemeinsamen Zeiger wie bei EDK2) und ein Touchscreen, die auf Pause klicken; Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
+| **Linux** | Baut die Linux-Edition und testet sie in Xvfb (`linux/test.sh`): mit einem falschen `libasound`, der in eine WAV-Datei schreibt, und einem kleinen X11-Client, der Radschritte, einen Klick auf Pause, die Leertaste und das Schließen durch den Fenstermanager schickt; dazu ohne Ton über `PutImage` in 2560 × 1600 (doppelt vergrößert), der Benchmark und die Fehler ohne X-Server und mit falschem Cookie. Packt `rustracker-linux.tar.gz` und ein Bild als Artefakt `linux` |
 | **DOS** | Baut die DOS-Edition (`dos/build.sh`), lässt sie im Linux-Testrahmen ohne Hardware durch alle Ansichten laufen (`dos/selftest_check.py`), spielt sie in DOSBox mit Sound Blaster 16 ab (`dos/dosbox_test.sh`: 8 s mit dynamischem, 30 s mit normalem CPU-Kern, mit Screenshots, dazu ein Benchmark mit 3 s pro Szene; noch nicht blockierend) und packt ZIP, Seite und Bilder als Artefakt `dos` |
-| **Pages** | Nur bei Push auf den Standard-Branch (`main` oder `master`): veröffentlicht beide Editionen mit „Neon Techno“ auf GitHub Pages (klassisch unter `/`, Framebuffer unter `/fb/`), das Promo-Video unter `/video/` und die DOS-Edition unter `/dos/`, mit der UEFI-Edition daneben |
+| **Pages** | Nur bei Push auf den Standard-Branch (`main` oder `master`): veröffentlicht beide Editionen mit „Neon Techno“ auf GitHub Pages (klassisch unter `/`, Framebuffer unter `/fb/`), das Promo-Video unter `/video/` und die DOS-Edition unter `/dos/`, mit der UEFI- und der Linux-Edition daneben |
 
 Für GitHub Pages musst du einmalig unter *Settings → Pages → Source* „GitHub Actions“ wählen.
 Danach öffnet [https://markusflad.github.io/rustracker/](https://markusflad.github.io/rustracker/) direkt den Tracker und [https://markusflad.github.io/rustracker/fb/](https://markusflad.github.io/rustracker/fb/) die Framebuffer-Edition; die WASM-Dateien dafür baut die CI bei jedem Push neu.
@@ -358,6 +362,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 RUSTFLAGS="-D missing_docs" RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ./build.sh --no-serve
 cargo run --release --bin mod2wav -- www/drozerix_-_neon_techno.mod /tmp/native.wav 10
+linux/test.sh                                   # braucht Xvfb
 node tests/wasm_smoke.mjs www/modplayer.wasm www/drozerix_-_neon_techno.mod /tmp/native.wav
 node tests/vis_smoke.mjs www-fb/modplayer.wasm www/drozerix_-_neon_techno.mod www-fb/mandel.wasm
 ```
@@ -474,6 +479,26 @@ gab es dort zunächst keinen: Der Treiber kannte Intels Controller mit eingescha
 nicht und versuchte nur den HDMI-Ton der Grafikkarte. Danach erreichte er den Controller, aber dessen Codec
 antwortete nicht, weil die Firmware DMA in nicht freigegebenen Speicher sperrt. Seit der Treiber seine Puffer über das
 PCI-I/O-Protokoll der Firmware freigibt, spielt auch der Laptop mit Ton ([Einzelheiten](docs/UEFI.md#auf-dem-msi-laptop)).
+
+## Linux-Edition (`linux/`)
+
+Unter Linux läuft der Rustracker nativ in einem X11-Fenster (auch unter XWayland), mit
+demselben Renderer wie die Framebuffer-Edition und Ton über ALSA, also auch über PipeWire oder
+PulseAudio. Bibliotheken braucht er keine: `linux/x11.rs` spricht das X11-Protokoll selbst über
+den Socket des Displays (Xauthority-Cookie, Fenster, Bilder über MIT-SHM oder `PutImage`,
+Tastaturbelegung, Events), `linux/alsa.rs` lädt `libasound.so.2` erst beim Start; ohne sie
+spielt das Programm stumm.
+
+```sh
+cargo build --release --bin rustracker
+target/release/rustracker                       # "Neon Techno", eingebaut
+target/release/rustracker song.mod --size 1920x1080
+```
+
+Optionen: `--size WxH`, `--fullscreen`, `--fps N`, `--device NAME`, `--no-sound`, `--no-shm`,
+`--bench [S]`, `--seconds S`. Tasten wie in den anderen Editionen, dazu F11 für das Vollbild;
+die Maus bedient Knöpfe und Order-Liste, das Rad die Lautstärke. Die CI baut auch ein fertiges
+`rustracker-linux.tar.gz` für die Webseite. Den Aufbau beschreibt [docs/LINUX.md](docs/LINUX.md).
 
 ## Promo-Video
 

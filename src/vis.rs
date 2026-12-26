@@ -18,11 +18,12 @@ use crate::replayer::Player;
 use crate::spectrum::{unit_db, LogScale, Spectrum};
 use crate::vis_spec::wf_color;
 
-/// Framebuffer capacity in pixels (e.g. 1280 x 860 or 720 x 1520).
-#[cfg(not(any(dos, uefi)))]
+/// Framebuffer capacity in pixels in the browser (e.g. 1280 x 860 or 720 x 1520).
+#[cfg(all(target_arch = "wasm32", not(any(dos, uefi))))]
 pub const FB_PIXELS: usize = 1_100_000;
-/// Framebuffer capacity in pixels: up to 1920 x 1200 in the UEFI build.
-#[cfg(uefi)]
+/// Framebuffer capacity in pixels: up to 1920 x 1200 in the UEFI build and natively (the
+/// Linux edition).
+#[cfg(any(uefi, all(not(target_arch = "wasm32"), not(dos))))]
 pub const FB_PIXELS: usize = 1920 * 1200;
 /// Framebuffer capacity in pixels: VGA 320 x 200 in the DOS build.
 #[cfg(dos)]
@@ -50,10 +51,10 @@ pub(crate) const FACE_N: usize = 256;
 #[cfg(dos)]
 pub(crate) const FACE_N: usize = 128;
 pub(crate) const PAL_LEN: usize = 2048;
-#[cfg(not(uefi))]
+#[cfg(any(dos, all(target_arch = "wasm32", not(uefi))))]
 pub(crate) const MAXW: usize = 1800;
-/// Widest frame: Full HD in the UEFI build.
-#[cfg(uefi)]
+/// Widest frame: Full HD in the UEFI build and natively (the Linux edition).
+#[cfg(any(uefi, all(not(target_arch = "wasm32"), not(dos))))]
 pub(crate) const MAXW: usize = 1920;
 pub(crate) const F_MIN: f64 = 30.0;
 pub(crate) const DB_MIN: f64 = -96.0;
