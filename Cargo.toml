@@ -16,6 +16,11 @@ path = "src/bin/mod2wav.rs"
 name = "fbshot"
 path = "src/bin/fbshot.rs"
 
+# the Linux edition: X11 (spoken directly) and ALSA (libasound, loaded at run time)
+[[bin]]
+name = "rustracker"
+path = "linux/main.rs"
+
 [profile.release]
 opt-level = 3
 lto = true

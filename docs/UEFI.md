@@ -470,7 +470,7 @@ kosten höchstens 6,5 ms.
 
 Der zweite echte PC war ein Laptop von 2025, ein MSI Vector 17 HX AI A2XW: Core Ultra 9 275HX
 (Arrow Lake, 8 Performance- und 16 Effizienzkerne, bis 5,4 GHz), Chipsatz HM870, dazu eine
-GeForce RTX 5080 Laptop GPU. Das Programm startete vom Stick, zeigte das Bild in Full HD (Modus 7
+GeForce RTX 5090 Laptop GPU. Das Programm startete vom Stick, zeigte das Bild in Full HD (Modus 7
 von 9; das Panel selbst hat 2560 × 1600) und lief flüssig, aber ohne Ton:
 
 ```

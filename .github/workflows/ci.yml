@@ -316,11 +316,33 @@ jobs:
   # Publishes the demo page to GitHub Pages on every push to the default branch: the tracker
   # page itself (index.html at the site root) with the modplayer.wasm built in the `wasm` job.
   # One-time setup: Settings -> Pages -> Source: "GitHub Actions".
+  linux:
+    name: Linux edition (X11 by hand, ALSA, tests in Xvfb)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Xvfb
+        run: command -v Xvfb || (sudo apt-get update && sudo apt-get install -y xvfb)
+      - name: Build and test in Xvfb
+        # a fake libasound.so.2 writes the sound into a WAV file; a small X11 client sends
+        # wheel steps, a click on pause, the space key and the window manager's request to
+        # close; then without sound through PutImage in 2560 x 1600, the benchmark, and the
+        # errors without X server and with a wrong cookie
+        run: linux/test.sh linux-site
+      - name: Pack
+        run: linux/package.sh linux-site
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: linux-site
+
   pages:
     name: Deploy to GitHub Pages
     # only for pushes to the repository's default branch (main or master)
     if: github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: [rust, wasm, songs, video, dos, uefi]
+    needs: [rust, wasm, songs, video, dos, uefi, linux]
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -347,6 +369,11 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: uefi
+          path: _site/dos
+      - name: And the Linux edition
+        uses: actions/download-artifact@v4
+        with:
+          name: linux
           path: _site/dos
       - uses: actions/upload-pages-artifact@v3
         with:
