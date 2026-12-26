@@ -59,7 +59,7 @@ Damit es nicht zwei Kopien gibt, die auseinanderlaufen, steht der gemeinsame Tei
 | `volume_hw` | Mixer des Sound Blasters oder Verstärker des Codecs | Verstärker des Codecs |
 | `irq_disable`, `irq_enable` | `cli`, `sti` | Prioritätsstufe der Firmware anheben und zurücksetzen |
 | `udelay` | Lesen von Port 80h | Zeitstempelzähler |
-| `hda_memory` | statisches Feld im Programm | Seiten unterhalb von 4 GB von der Firmware |
+| `hda_memory` | statisches Feld im Programm | Puffer unterhalb von 4 GB, über PCI I/O für den Controller freigegeben |
 | `hda_registers` | Register unter 4 GB, darüber keine | jede Adresse, die die Seitentabellen abbilden |
 
 Dazu kommen die Größe der Bilder (`FRAME_W`, `FRAME_H`, unter DOS 320 × 200) und die Größe der
@@ -138,8 +138,11 @@ schützt sich `poll_now`. Der SSE-Zustand des Hauptprogramms ist im Timer-Event 
 Firmware rettet ihn im Interrupt.
 
 Speicher, den der HD-Audio-Controller liest (Befehlsringe, Beschreibungsliste, Puffer), holt
-das Programm mit `AllocatePages` unterhalb von 4 GB, weil der Treiber 32-Bit-Adressen in die
-Register schreibt. Die Register selbst dürfen unter UEFI oberhalb von 4 GB liegen, wo neuere
+das Programm für jeden Controller, den es versucht, beim PCI-I/O-Protokoll der Firmware
+(`AllocateBuffer`, dann `Map` als gemeinsamen Puffer): unterhalb von 4 GB, weil der Treiber
+32-Bit-Adressen in die Register schreibt, und für genau dieses Gerät freigegeben (warum, steht
+unter [Auf dem MSI-Laptop](#auf-dem-msi-laptop)). Findet es kein PCI I/O für das Gerät, nimmt es
+Seiten von `AllocatePages`. Die Register selbst dürfen unter UEFI oberhalb von 4 GB liegen, wo neuere
 Laptops die Geräte ihres Chipsatzes einblenden: `hda_registers` sieht dann in den
 Seitentabellen nach, ob die Firmware die Adresse abbildet, und gibt sie sonst nicht heraus.
 Gesucht wird der Controller wie unter DOS über den PCI-Konfigurationsraum, Gerät für Gerät, bis
@@ -309,14 +312,17 @@ Adresse noch auf sich selbst abgebildet ist; am Ende, ob alles wieder so ist wie
 einen HD-Audio-Controller mit Konfigurationsraum, Registern, Befehlsringen und einem kleinen
 Codec (DAC 2 an Line-Out 3, wie QEMUs `hda-output`). Mit `-A` steht derselbe Controller da wie
 auf dem MSI-Laptop: als Intel 7F50 auf 80:1F.3 mit Klasse 0401h und Registern oberhalb von 4 GB,
-und davor auf 01:00.1 ein NVIDIA-Controller, dessen Codec nicht antwortet. Sein Ausgabestrom „spielt“ den Puffer in
+und davor auf 01:00.1 ein NVIDIA-Controller, dessen Codec nicht antwortet. Beide gibt es auch
+als PCI I/O, und der Intel-Controller erreicht wie dort nur Speicher, den das Programm für ihn
+freigegeben hat; alles andere gilt als gesperrt. Sein Ausgabestrom „spielt“ den Puffer in
 Echtzeit ab, schreibt ihn auf Wunsch als WAV und zählt Blöcke, die zweimal unverändert
 drankommen, also nicht rechtzeitig nachgemischt wurden. Der Testrahmen prüft das Bild
 (Größe laut Meldungen, schwarzer Rand, gleichmäßig vergrößerte Pixel, nicht einfarbig), die MTRR
 und den Ton (DAC auf Strom 1,
 Line-Out an, gleiche Formate, genug Klang, kein Block doppelt), bei `-A` außerdem, dass der
-NVIDIA-Controller zuerst versucht und der Intel-Controller genommen wurde und dass dessen Link
-ohne dynamisches Clock-Gating aus dem Reset kam. Was er abspielt, korreliert mit dem nativen
+NVIDIA-Controller zuerst versucht und der Intel-Controller genommen wurde, dass dessen Link
+ohne dynamisches Clock-Gating aus dem Reset kam, dass kein DMA außerhalb der freigegebenen
+Puffer lag und dass am Ende jede Freigabe zurückgegeben ist. Was er abspielt, korreliert mit dem nativen
 Gleitkomma-Rendern des Songs zu 0,9995.
 
 **QEMU mit OVMF (`uefi/qemu_test.sh`, nur in der CI).** Die CI startet `BOOTX64.EFI` von einem
@@ -443,14 +449,42 @@ Controller kommen drei Dinge dazu:
   Links Bit 6 des Registers CGCTL im Konfigurationsraum aus (MISCBDCGE) und danach wieder ein.
   Linux macht das für alle Controller ab Skylake, damit sich die Codecs nach dem Reset melden.
 
-Der Testrahmen stellt den Laptop mit `-A` nach. Mit dem alten Treiber liefert er genau die
-Meldung von oben und spielt ohne Ton, mit dem neuen spielt er über den Intel-Controller. Ob der
-Laptop selbst damit Ton gibt, ist noch offen. Lautsprecher von Laptops hängen manchmal an einem
-eigenen Verstärker, den erst der Treiber des Herstellers einschaltet; die Kopfhörerbuchse ist
-dann der sicherere Test.
+Im zweiten Lauf kam der Treiber damit bis zum Intel-Controller: Seine Register waren
+erreichbar, der Reset gelang, und in `STATESTS` meldete sich ein Codec auf Adresse 0. Aber
+auch dieser Codec antwortete auf keinen Befehl, genau wie der der NVIDIA-Karte:
 
-Der Benchmark erreicht einen Gesamtwert von 247,1, mehr als das Doppelte des Haswell in Full HD
-(109,5):
+```
+HD Audio at 01:00.1 (10DE:22E9): codecs 0001, codec 0 (0000:0000) does not answer;
+HD Audio at 80:1F.3 (8086:7F50, with DSP): codecs 0001, codec 0 (0000:0000) does not answer;
+Playing without sound.
+```
+
+Zwei verschiedene Controller mit demselben Fehler sprechen gegen den Codec und für etwas, das
+beide teilen: den Weg vom Controller in den Arbeitsspeicher. Befehle holt der Controller per DMA
+aus dem CORB und schreibt die Antworten per DMA in den RIRB. Neuere PCs sperren DMA aber schon
+vor dem Betriebssystem („pre-boot DMA protection“, die Windows für seinen Kernel-DMA-Schutz
+verlangt und die gerade bei Thunderbolt wichtig ist): Die Firmware schaltet die IOMMU ein (bei
+Intel VT-d), und ein Gerät erreicht dann nur Speicher, den ein Treiber über das
+PCI-I/O-Protokoll für dieses Gerät freigegeben hat. Die Puffer des Programms kamen bisher
+einfach von `AllocatePages`. Auf dem Haswell von 2013 gab es diesen Schutz noch nicht, in QEMU
+auch nicht.
+
+Der Treiber holt die Puffer deshalb jetzt für jeden Controller beim PCI-I/O-Protokoll der
+Firmware, gibt sie mit `Map` für ihn frei und gibt sie wieder zurück,
+bevor er den nächsten Controller versucht, und am Ende. Die Meldung zeigt das mit
+`DMA through PCI I/O`. Antwortet ein Codec trotzdem nicht, steht dahinter, wo die
+Befehlsringe stehen: ob der Controller die Befehle geholt hat (`CORBRP`), ob Antworten kamen
+(`RIRBWP`), Speicherfehler (`CORBSTS`, `RIRBSTS`) und der PCI-Status, in dem Bit 13 einen
+abgewiesenen DMA-Zugriff des Controllers anzeigt.
+
+Der Testrahmen stellt den Laptop mit `-A` nach, mit dieser Sperre. Ohne die Freigabe liefert
+er dieselben Meldungen wie der Laptop im zweiten Lauf, mit ihr spielt er über den
+Intel-Controller. Ob der Laptop selbst damit Ton gibt, ist noch offen. Lautsprecher von Laptops
+hängen manchmal an einem eigenen Verstärker, den erst der Treiber des Herstellers einschaltet;
+die Kopfhörerbuchse ist dann der sicherere Test.
+
+Der Benchmark erreicht einen Gesamtwert von 247,1 (im zweiten Lauf 252,4), mehr als das
+Doppelte des Haswell in Full HD (109,5):
 
 | Ansicht | Haswell | Laptop | | Zeichnen Haswell | Zeichnen Laptop | Kopieren Haswell | Kopieren Laptop |
 |---|---|---|---|---|---|---|---|

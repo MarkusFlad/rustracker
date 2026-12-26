@@ -27,7 +27,8 @@
  *     -a          HD Audio controller;  -w FILE: write what it plays as WAV
  *     -A          the same controller as on the MSI laptop: Intel 7F50 at 80:1F.3 with
  *                 class 0401 (DSP on) and its registers above 4 GB, after an NVIDIA HDMI
- *                 controller at 01:00.1 whose codec does not answer
+ *                 controller at 01:00.1 whose codec does not answer; both with PCI I/O,
+ *                 and DMA protection: the Intel controller reaches only memory mapped for it
  *     -o FILE     the last picture as PPM
  *
  * Exit code: the program's status, or 100 + n if a check fails.
@@ -62,6 +63,7 @@ typedef struct {
 static const Guid LOADED_IMAGE = {0x5B1B31A1, 0x9562, 0x11D2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 static const Guid FILE_SYSTEM = {0x964E5B22, 0x6459, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 static const Guid GOP_GUID = {0x9042A9DE, 0x23DC, 0x4A38, {0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A}};
+static const Guid PCI_IO_GUID = {0x4CF5B200, 0x68B8, 0x4CA5, {0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A}};
 
 extern STATUS EFIAPI efi_main(void *image, void *st);
 
@@ -105,6 +107,18 @@ static uint8_t cfg_gpu[256], cfg_nv[256], cfg_lpc[256];
 static uint8_t *nv_regs;
 static uint64_t pt_extra;  /* -A: the registers' address, mapped by the page tables too */
 static int cg_in_reset;    /* -A: link leaves its reset with dynamic clock gating on (CGCTL bit 6) */
+/* -A: DMA protection as on the laptop: the controller reaches only memory mapped for it
+ * through PCI I/O (Map); anything else counts as blocked and does not happen */
+static uint64_t dma_lo, dma_hi;  /* the Intel controller's mapping, [lo, hi) */
+static long dma_blocked;
+static int dma_maps, dma_unmaps;
+static int dma_ok(uint64_t a, uint64_t n) {
+    if (!laptop) return 1;
+    if (a >= dma_lo && a + n <= dma_hi) return 1;
+    if (!dma_blocked++) printf("[harness] DMA to %llx blocked (not mapped for the controller)\n", (unsigned long long)a);
+    cfg[7] |= 0x20;                   /* PCI status: received master abort */
+    return 0;
+}
 static uint32_t corb_rp, rirb_wp;
 static int running;
 static double run_t0;
@@ -157,6 +171,7 @@ static void corb_run(void) {
     if (!(bar[0x4C] & 2) || !(bar[0x5C] & 2)) return;
     uint32_t wp = rd16(0x48) & 0xFF;
     uint64_t corb = rd32(0x40), rirb = rd32(0x50);
+    if (!dma_ok(corb, 1024) || !dma_ok(rirb, 2048)) return;
     while (corb_rp != wp) {
         corb_rp = (corb_rp + 1) & 0xFF;
         uint32_t verb;
@@ -182,6 +197,7 @@ static void hda_advance(void) {
     if (cbl == 0 || nb > 8) { busy = 0; return; }
     uint64_t target = (uint64_t)((now_us() - run_t0) * stream_rate() / 1e6) * 4;
     uint64_t bdl = rd32(SD0 + 0x18);
+    if (!dma_ok(bdl, 16 * nb)) { busy = 0; return; }
     while (played < target) {
         uint32_t pos = played % cbl, e = 0, off = pos;
         uint32_t ent[4];
@@ -192,6 +208,7 @@ static void hda_advance(void) {
             e++;
         }
         uint8_t *buf = (uint8_t *)(uintptr_t)ent[0];
+        if (!dma_ok(ent[0], ent[2])) break;
         if (off == 0) {
             uint32_t sum = 0, any = 0;
             for (uint32_t i = 0; i < ent[2]; i += 4) {
@@ -219,7 +236,7 @@ static void hda_advance(void) {
         if (wav) fwrite(buf + off, 1, n, wav);
         played += n;
     }
-    if (bar[0x70] & 1) { /* DMA position buffer: stream 4 (the first output stream) */
+    if ((bar[0x70] & 1) && dma_ok(rd32(0x70) & ~0x7Fu, 8 * 8)) { /* DMA position buffer: stream 4 */
         uint32_t lp = played % cbl;
         memcpy((void *)(uintptr_t)(rd32(0x70) & ~0x7Fu) + 4 * 8, &lp, 4);
     }
@@ -276,6 +293,7 @@ static void hda_setup(int like_laptop) {
     bar = laptop ? aligned_alloc(0x4000, 0x4000) : low_alloc(0x4000);
     memset(bar, 0, 0x4000);
     bar[3] = 1;                            /* VMAJ 1, VMIN 0: HD Audio 1.0 */
+    bar[0x4E] = bar[0x5E] = 0x42;          /* CORBSIZE, RIRBSIZE: 256 entries */
     memset(cfg, 0, sizeof cfg);
     uint64_t b = (uint64_t)(uintptr_t)bar | 4; /* 64-bit memory window */
     put32(cfg, 0, laptop ? 0x7F508086 : 0x8C208086);
@@ -796,7 +814,63 @@ static struct {
     void *tables;
 } st;
 
+/* PCI I/O for the laptop's two audio controllers (handles 0x10 and 0x11) */
+typedef struct { void *f[18]; uint64_t rom_size; void *rom; uint32_t bus, dev, fn; } PciIo;
+static PciIo pci_ios[2];
+static STATUS EFIAPI pio_location(PciIo *p, uint64_t *seg, uint64_t *bus, uint64_t *dev, uint64_t *fn) {
+    *seg = 0; *bus = p->bus; *dev = p->dev; *fn = p->fn;
+    return OK;
+}
+static STATUS EFIAPI pio_alloc(PciIo *p, uint32_t type, uint32_t mem, uint64_t pages, void **host, uint64_t attr) {
+    (void)p; (void)type;
+    if ((mem != 4 && mem != 6) || (attr & ~0x8880ULL)) return E_INVALID;
+    *host = low_alloc(pages * 4096);
+    return OK;
+}
+static STATUS EFIAPI pio_free(PciIo *p, uint64_t pages, void *host) { (void)p; munmap(host, pages * 4096); return OK; }
+static STATUS EFIAPI pio_map(PciIo *p, uint32_t op, void *host, uint64_t *n, uint64_t *dev, void **map) {
+    if (op != 2) return E_UNSUPPORTED;    /* the program maps common buffers only */
+    *dev = (uint64_t)(uintptr_t)host;
+    *map = (void *)(uintptr_t)(p - pci_ios + 1);
+    if (p == &pci_ios[1]) { dma_lo = *dev; dma_hi = *dev + *n; }
+    dma_maps++;
+    return OK;
+}
+static STATUS EFIAPI pio_unmap(PciIo *p, void *map) {
+    if (map != (void *)(uintptr_t)(p - pci_ios + 1)) return E_INVALID;
+    if (p == &pci_ios[1]) dma_lo = dma_hi = 0;
+    dma_unmaps++;
+    return OK;
+}
+static STATUS EFIAPI pio_attributes(PciIo *p, uint32_t op, uint64_t attr, uint64_t *result) { (void)p; (void)op; (void)attr; (void)result; return OK; }
+static void pci_io_setup(void) {
+    for (int i = 0; i < 2; i++) {
+        for (int k = 0; k < 18; k++) pci_ios[i].f[k] = (void *)missing;
+        pci_ios[i].f[9] = (void *)pio_map;
+        pci_ios[i].f[10] = (void *)pio_unmap;
+        pci_ios[i].f[11] = (void *)pio_alloc;
+        pci_ios[i].f[12] = (void *)pio_free;
+        pci_ios[i].f[14] = (void *)pio_location;
+        pci_ios[i].f[15] = (void *)pio_attributes;
+    }
+    pci_ios[0].bus = 1, pci_ios[0].dev = 0, pci_ios[0].fn = 1;
+    pci_ios[1].bus = 0x80, pci_ios[1].dev = 0x1F, pci_ios[1].fn = 3;
+}
+static STATUS EFIAPI locate_handle_buffer(uint32_t type, const Guid *g, void *key, uint64_t *n, void ***buf) {
+    (void)key;
+    if (!laptop || type != 2 || memcmp(g, &PCI_IO_GUID, 16)) return E_NOT_FOUND;
+    *buf = malloc(2 * sizeof(void *));
+    (*buf)[0] = (void *)0x10;
+    (*buf)[1] = (void *)0x11;
+    *n = 2;
+    return OK;
+}
+
 static STATUS EFIAPI handle_protocol(void *h, const Guid *g, void **out) {
+    if (laptop && (h == (void *)0x10 || h == (void *)0x11) && !memcmp(g, &PCI_IO_GUID, 16)) {
+        *out = &pci_ios[(uintptr_t)h - 0x10];
+        return OK;
+    }
     if (h == (void *)1 && !memcmp(g, &LOADED_IMAGE, 16)) { *out = &image; return OK; }
     if (h == (void *)2 && !memcmp(g, &FILE_SYSTEM, 16)) { *out = &file_system; return OK; }
     return E_UNSUPPORTED;
@@ -821,12 +895,14 @@ static void report(STATUS status) {
         if (stale) fail("blocks were played twice without being refilled");
         if (running) fail("the stream still runs");
         if (laptop) {
-            const char *nv = strstr(console, "HD Audio at 01:00.1 (10DE:22E9): codecs 0001, codec 0 (0000:0000) does not answer");
-            const char *in = strstr(console, "HD Audio at 80:1F.3 (8086:7F50, with DSP): codecs 0004");
+            const char *nv = strstr(console, "HD Audio at 01:00.1 (10DE:22E9): DMA through PCI I/O, codecs 0001, codec 0 (0000:0000) does not answer");
+            const char *in = strstr(console, "HD Audio at 80:1F.3 (8086:7F50, with DSP): DMA through PCI I/O, codecs 0004");
             if (!nv) fail("the NVIDIA controller was not tried first");
-            if (!in || (nv && in < nv)) fail("the Intel controller with DSP was not used");
+            if (!in || (nv && in < nv)) fail("the Intel controller with DSP was not used through PCI I/O");
             if (cg_in_reset) fail("the link left its reset with dynamic clock gating on");
             if (!(cfg[0x48] & 0x40)) fail("dynamic clock gating not switched on again");
+            if (dma_blocked) fail("the controller's DMA went outside its mapped buffers");
+            if (dma_maps != 2 || dma_unmaps != 2) fail("not every DMA mapping was given back");
         }
     } else printf("\n");
     printf("[harness] %d MTRR writes, %d PAT writes, %d TLB flushes, framebuffer %s write-combining\n", mtrr_writes, pat_writes, pt_flushes, wc_full ? "was" : "never");
@@ -939,7 +1015,9 @@ int main(int argc, char **argv) {
     bs.f[16] = (void *)handle_protocol;
     bs.f[28] = (void *)stall;
     bs.f[29] = (void *)set_watchdog;
+    bs.f[36] = (void *)locate_handle_buffer;
     bs.f[37] = (void *)locate_protocol;
+    pci_io_setup();
     rs.f[10] = (void *)reset_system;
     for (int i = 0; i < 9; i++) con_out.f[i] = (void *)missing;
     con_out.f[0] = (void *)in_reset;

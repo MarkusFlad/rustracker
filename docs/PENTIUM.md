@@ -729,7 +729,8 @@ Die Demoszene war dafür 5 % schneller. Die Aufteilung hat nichts gekostet.
 Der dritte Rechner ist ein MSI Vector 17 HX AI A2XW mit **Intel Core Ultra 9 275HX** (Arrow
 Lake, 2025): 8 Performance- und 16 Effizienzkerne, bis 5,4 GHz, 36 MB L3-Cache. Gemessen hat ihn
 bisher nur die UEFI-Edition in Full HD, noch ohne Ton (warum, steht in
-[UEFI.md](UEFI.md#auf-dem-msi-laptop)). Alle Gesamtwerte bisher:
+[UEFI.md](UEFI.md#auf-dem-msi-laptop)). Ein zweiter Lauf kam auf 252,4, jede Ansicht auf
+höchstens 5 % gleich; die Tabellen zeigen den ersten. Alle Gesamtwerte bisher:
 
 | Rechner | Edition | Bild | Gesamtwert |
 |---|---|---|---|

@@ -252,8 +252,9 @@ jobs:
         run: |
           uefi/out/harness vol -c 'x.efi /T8' -a -t 55000 -u -P 1g -w uefi-site/harness.wav -k '2000:+,3000:-,4000: ,5000: '
       - name: Harness like the MSI laptop, NVIDIA's HDMI audio first, Intel with DSP above 4 GB
-        # the Intel controller (class 0401) behind a silent one, registers above 4 GB, and
-        # no dynamic clock gating while its link leaves the reset
+        # the Intel controller (class 0401) behind a silent one, registers above 4 GB, no
+        # dynamic clock gating while its link leaves the reset, and DMA protection: the
+        # controller reaches only buffers mapped for it through PCI I/O
         run: |
           uefi/out/harness vol -c 'x.efi /T4' -A -k '2000:+,3000:-'
       - name: Harness, 320 x 200 (/L) with HD Audio, Blt only

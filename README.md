@@ -469,8 +469,9 @@ Seitenattribute ein: Dann kopiert der Haswell ein Full-HD-Bild in 4,9 statt 45,8
 und die meisten Ansichten laufen mit den vollen 70 Bildern pro Sekunde. Auf einem Laptop von 2025 (MSI Vector 17 HX AI, Core Ultra 9 275HX)
 erreicht der Benchmark 247,1, gut das Doppelte des Haswell ([Vergleich](docs/PENTIUM.md#ein-laptop-von-2025)). Ton
 gab es dort zunächst keinen: Der Treiber kannte Intels Controller mit eingeschaltetem DSP (PCI-Klasse 0401h) noch
-nicht und versuchte nur den HDMI-Ton der Grafikkarte; die heutige Fassung nimmt auch ihn
-([Einzelheiten](docs/UEFI.md#auf-dem-msi-laptop)).
+nicht und versuchte nur den HDMI-Ton der Grafikkarte. Danach erreichte er den Controller, aber dessen Codec
+antwortete nicht, vermutlich weil die Firmware DMA in nicht freigegebenen Speicher sperrt; die heutige Fassung gibt
+ihre Puffer über das PCI-I/O-Protokoll der Firmware frei ([Einzelheiten](docs/UEFI.md#auf-dem-msi-laptop)).
 
 ## Promo-Video
 

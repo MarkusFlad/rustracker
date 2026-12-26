@@ -108,6 +108,33 @@ static GOP_GUID: Guid = Guid {
     c: 0x4A38,
     d: [0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A],
 };
+static PCI_IO_GUID: Guid = Guid {
+    a: 0x4CF5_B200,
+    b: 0x68B8,
+    c: 0x4CA5,
+    d: [0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A],
+};
+const BY_PROTOCOL: u32 = 2;
+const BOOT_SERVICES_DATA: u32 = 4;
+const PCI_IO_COMMON_BUFFER: u32 = 2;
+const PCI_IO_ATTR_ENABLE: u32 = 2;
+const PCI_IO_MEMORY_BUS_MASTER: u64 = 0x0600;
+
+/// EFI_PCI_IO_PROTOCOL, as far as the program uses it: buffers a device may reach by DMA.
+#[repr(C)]
+struct PciIo {
+    poll: [usize; 2],
+    access: [usize; 6], // memory, I/O and configuration space: read, write
+    copy_mem: usize,
+    map: extern "efiapi" fn(*mut PciIo, u32, usize, *mut usize, *mut u64, *mut usize) -> Status,
+    unmap: extern "efiapi" fn(*mut PciIo, usize) -> Status,
+    allocate_buffer: extern "efiapi" fn(*mut PciIo, u32, u32, usize, *mut usize, u64) -> Status,
+    free_buffer: extern "efiapi" fn(*mut PciIo, usize, usize) -> Status,
+    flush: usize,
+    get_location:
+        extern "efiapi" fn(*mut PciIo, *mut usize, *mut usize, *mut usize, *mut usize) -> Status,
+    attributes: extern "efiapi" fn(*mut PciIo, u32, u64, usize) -> Status,
+}
 
 #[repr(C)]
 struct SystemTable {
@@ -171,7 +198,8 @@ struct BootServices {
     close_protocol: usize,
     open_protocol_information: usize,
     protocols_per_handle: usize,
-    locate_handle_buffer: usize,
+    locate_handle_buffer:
+        extern "efiapi" fn(u32, *const Guid, usize, *mut usize, *mut usize) -> Status,
     locate_protocol: extern "efiapi" fn(*const Guid, usize, *mut usize) -> Status,
 }
 
@@ -405,9 +433,103 @@ unsafe fn udelay(us: u32) {
     while rt_tsc() < end {}
 }
 
-/// Memory for dos/hda.rs.
-unsafe fn hda_memory(bytes: u32) -> u32 {
-    alloc_low(bytes as usize)
+// Buffers mapped for the HD Audio controller through the firmware's PCI I/O protocol.
+static mut DMA_IO: usize = 0; // its PCI I/O protocol, 0 if nothing is mapped
+static mut DMA_MAP: usize = 0;
+static mut DMA_HOST: usize = 0;
+static mut DMA_PAGES: usize = 0;
+static mut DMA_LOW: u32 = 0; // without PCI I/O: memory from alloc_low, for every controller
+
+/// Memory for dos/hda.rs that the controller at `bus:dev.f` may reach by DMA: its address
+/// for the processor and for the controller.
+///
+/// Newer PCs protect memory from devices already before the operating system starts
+/// ("pre-boot DMA protection", with the IOMMU, VT-d at Intel): a device then reaches only
+/// buffers that a driver has mapped for it with the firmware's PCI I/O protocol. So this asks
+/// it for a common buffer of the controller (below 4 GB) and maps it. Buffers mapped for an
+/// earlier controller are given back first. Without PCI I/O for the controller, or if the
+/// firmware refuses, plain pages below 4 GB.
+unsafe fn hda_memory(bus: u32, dev: u32, f: u32, bytes: u32) -> (u32, u32) {
+    dma_free();
+    let io = pci_io(bus, dev, f);
+    if io != 0 {
+        let p = io as *mut PciIo;
+        let pages = (bytes as usize + 4095) / 4096;
+        let mut host: usize = 0;
+        let mut n = pages * 4096;
+        let mut device: u64 = 0;
+        let mut map: usize = 0;
+        if ((*p).allocate_buffer)(p, 0, BOOT_SERVICES_DATA, pages, &mut host, 0) != 0 {
+            log(b"no PCI I/O buffer, ");
+        } else if ((*p).map)(p, PCI_IO_COMMON_BUFFER, host, &mut n, &mut device, &mut map) != 0 {
+            log(b"no DMA mapping, ");
+            ((*p).free_buffer)(p, pages, host);
+        } else if n < bytes as usize
+            || host as u64 + n as u64 > 0x1_0000_0000
+            || device + n as u64 > 0x1_0000_0000
+        {
+            log(b"DMA mapping above 4 GB, ");
+            ((*p).unmap)(p, map);
+            ((*p).free_buffer)(p, pages, host);
+        } else {
+            ((*p).attributes)(p, PCI_IO_ATTR_ENABLE, PCI_IO_MEMORY_BUS_MASTER, 0);
+            DMA_IO = p as usize;
+            DMA_MAP = map;
+            DMA_HOST = host;
+            DMA_PAGES = pages;
+            log(b"DMA through PCI I/O, ");
+            return (host as u32, device as u32);
+        }
+    }
+    if DMA_LOW == 0 {
+        DMA_LOW = alloc_low(bytes as usize);
+    }
+    (DMA_LOW, DMA_LOW)
+}
+
+/// Gives the buffers mapped for a controller back to the firmware (its DMA has stopped).
+unsafe fn dma_free() {
+    if DMA_IO != 0 {
+        let p = DMA_IO as *mut PciIo;
+        ((*p).unmap)(p, DMA_MAP);
+        ((*p).free_buffer)(p, DMA_PAGES, DMA_HOST);
+        DMA_IO = 0;
+    }
+}
+
+/// The firmware's PCI I/O protocol for the device at `bus:dev.f` (segment 0), or 0.
+unsafe fn pci_io(bus: u32, dev: u32, f: u32) -> usize {
+    let mut n: usize = 0;
+    let mut handles: usize = 0;
+    if ((*BS).locate_handle_buffer)(BY_PROTOCOL, &PCI_IO_GUID, 0, &mut n, &mut handles) != 0
+        || handles == 0
+    {
+        return 0;
+    }
+    let mut found = 0;
+    let mut i = 0;
+    while i < n && found == 0 {
+        let mut p: usize = 0;
+        let h = *((handles + i * 8) as *const usize);
+        if ((*BS).handle_protocol)(h, &PCI_IO_GUID, &mut p) == 0 && p != 0 {
+            let io = p as *mut PciIo;
+            let mut sg: usize = 9;
+            let mut b: usize = 0;
+            let mut d: usize = 0;
+            let mut fu: usize = 0;
+            if ((*io).get_location)(io, &mut sg, &mut b, &mut d, &mut fu) == 0
+                && sg == 0
+                && b == bus as usize
+                && d == dev as usize
+                && fu == f as usize
+            {
+                found = p;
+            }
+        }
+        i += 1;
+    }
+    ((*BS).free_pool)(handles);
+    found
 }
 
 /// Pointer for the HD Audio registers at physical address `hi`:`lo` (dos/hda.rs). The
@@ -1680,6 +1802,8 @@ unsafe fn log_bench() {
 /// The end: writes the messages to RTRACK.LOG and the console, then switches off (/O),
 /// returns to the shell, or waits for a key and returns to the firmware.
 unsafe fn finish(code: Status) -> Status {
+    hda_stop();
+    dma_free();
     write_file(b"RTRACK.LOG", (&raw const LOG[0]) as usize, LOG_N);
     print_log();
     if POWER_OFF {

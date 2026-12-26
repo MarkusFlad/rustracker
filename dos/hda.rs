@@ -12,8 +12,9 @@
 //! after each half. The stream position is also the clock of the display.
 //!
 //! The platform layer provides `HDA_BLOCKS`, `hda_memory` (memory below 4 GB for the rings
-//! and buffers), `hda_registers` (a pointer for the register window) and `udelay` (waiting
-//! some microseconds). The codec side (finding the path from a converter to the jacks) is in
+//! and buffers that the controller may reach by DMA, with its address for the processor and
+//! for the controller), `hda_registers` (a pointer for the register window) and `udelay`
+//! (waiting some microseconds). The codec side (finding the path from a converter to the jacks) is in
 //! `src/hda_codec.rs`.
 
 use super::*;
@@ -65,6 +66,8 @@ static mut RIRB: u32 = 0;
 static mut BDL: u32 = 0;
 static mut BUF: u32 = 0;
 static mut POSBUF: u32 = 0; // DMA position buffer (the controller writes every stream's position)
+static mut MEM_HOST: u32 = 0; // the memory from `hda_memory`: address for the processor
+static mut MEM_DEV: u32 = 0; // and for the controller (the same unless an IOMMU remaps it)
 static mut SI: u32 = 0; // index of the output stream (input streams count first)
 static mut USE_POSBUF: bool = false; // position from the position buffer instead of LPIB
 static mut PCI_BUS: u32 = 0; // where the controller is (for the diagnosis)
@@ -203,7 +206,7 @@ unsafe fn rings_start() -> bool {
     let (code, n) = ring_size(r8(CORBSIZE));
     w8(CORBSIZE, (r8(CORBSIZE) & 0xFC) | code);
     CMASK = n - 1;
-    w32(CORBLBASE, CORB);
+    w32(CORBLBASE, dma(CORB));
     w32(CORBUBASE, 0);
     w16(CORBRP, 0x8000); // reset the read pointer (some controllers want to see it set)
     let mut i = 0;
@@ -222,7 +225,7 @@ unsafe fn rings_start() -> bool {
     let (code, n) = ring_size(r8(RIRBSIZE));
     w8(RIRBSIZE, (r8(RIRBSIZE) & 0xFC) | code);
     RMASK = n - 1;
-    w32(RIRBLBASE, RIRB);
+    w32(RIRBLBASE, dma(RIRB));
     w32(RIRBUBASE, 0);
     w16(RIRBWP, 0x8000); // reset the write pointer
     RP = 0;
@@ -240,13 +243,15 @@ unsafe fn controller_off() {
     w32(GCTL, r32(GCTL) & 0xFFFF_FFFE);
 }
 
-/// Places CORB, RIRB, buffer descriptor list and sample buffer in the memory from
-/// `hda_memory` and clears it; false without memory.
-unsafe fn layout() -> bool {
-    let p = hda_memory(HDA_MEM_BYTES);
-    if p == 0 {
+/// Places CORB, RIRB, buffer descriptor list and sample buffer in memory from `hda_memory`
+/// for the controller at `bus:dev.f` and clears it; false without memory.
+unsafe fn layout(bus: u32, dev: u32, f: u32) -> bool {
+    let (p, d) = hda_memory(bus, dev, f, HDA_MEM_BYTES);
+    if p == 0 || d == 0 {
         return false;
     }
+    MEM_HOST = p;
+    MEM_DEV = d;
     let mut i = 0;
     while i < HDA_MEM_BYTES / 4 {
         poke32(phys(p + i * 4) as *mut u32, 0);
@@ -259,6 +264,11 @@ unsafe fn layout() -> bool {
     BUF = a + 3200;
     POSBUF = BUF + HDA_BLOCKS * BLOCK * 4; // 30 streams * 8 bytes at most
     true
+}
+
+/// The controller's address for physical address `a` in the memory from `hda_memory`.
+unsafe fn dma(a: u32) -> u32 {
+    a - MEM_HOST + MEM_DEV
 }
 
 unsafe fn log_bdf(bus: u32, dev: u32, f: u32) {
@@ -276,10 +286,6 @@ unsafe fn log_bdf(bus: u32, dev: u32, f: u32) {
 /// # Returns
 /// True if the sound can play over HD Audio (then [`hda_start`] starts it).
 pub(super) unsafe fn hda_init(vol: u32, vmax: u32) -> bool {
-    if !layout() {
-        log(b"HD Audio: no memory for its buffers\r\n");
-        return false;
-    }
     // first pass without Intel's display audio at 00:03.0 (Haswell, Broadwell: HDMI only,
     // and it needs the graphics driver's power well), second pass with it
     let mut pass = 0;
@@ -384,6 +390,10 @@ unsafe fn controller(bus: u32, dev: u32, f: u32, id: u32, vol: u32, vmax: u32) -
         log(b"not HD Audio\r\n");
         return false;
     }
+    if !layout(bus, dev, f) {
+        log(b"no memory for its buffers\r\n");
+        return false;
+    }
     // with a DSP (Skylake and later), as Linux does: no dynamic clock gating of the link
     // during its reset (CGCTL bit 6, MISCBDCGE), else the codecs may not announce themselves
     let cgctl = pci_read(bus, dev, f, 0x48);
@@ -443,7 +453,9 @@ unsafe fn codec(a: u32, vol: u32, vmax: u32) -> bool {
     log_hex(CODEC.vendor & 0xFFFF, 4);
     log(b")");
     if !ok || FAILS != 0 {
-        log(b" does not answer; ");
+        log(b" does not answer");
+        rings_state();
+        log(b"; ");
         return false;
     }
     if !plan(&*(&raw const CODEC), &mut *(&raw mut PLAN)) {
@@ -484,6 +496,23 @@ unsafe fn codec(a: u32, vol: u32, vmax: u32) -> bool {
     true
 }
 
+/// Writes where the command rings stand into the log: whether the controller fetched the
+/// commands (CORBRP), whether answers came (RIRBWP), memory errors (CORBSTS, RIRBSTS) and the
+/// PCI status (bit 13: the controller's own DMA was refused).
+unsafe fn rings_state() {
+    field(b" (CORBRP ", r16(CORBRP), 4);
+    field(b" CORBWP ", r16(CORBWP), 4);
+    field(b" RIRBWP ", r16(RIRBWP), 4);
+    field(b" CORBSTS ", r8(0x4D), 2);
+    field(b" RIRBSTS ", r8(RIRBSTS), 2);
+    field(
+        b" PCISTS ",
+        pci_read(PCI_BUS, PCI_DEV, PCI_FN, 0x04) >> 16,
+        4,
+    );
+    log(b")");
+}
+
 /// Sets up the first output stream: reset, the blocks of the buffer as its descriptor list,
 /// stream number `TAG`. Not yet running; the format follows once a codec is chosen.
 unsafe fn stream_setup() -> bool {
@@ -509,7 +538,7 @@ unsafe fn stream_setup() -> bool {
     let mut e = 0;
     while e < HDA_BLOCKS {
         let p = phys(BDL + e * 16);
-        poke32(p as *mut u32, BUF + e * half);
+        poke32(p as *mut u32, dma(BUF + e * half));
         poke32((p + 4) as *mut u32, 0);
         poke32((p + 8) as *mut u32, half);
         poke32((p + 12) as *mut u32, 0); // no interrupt on completion
@@ -518,11 +547,11 @@ unsafe fn stream_setup() -> bool {
     w32(SD + SD_CTL, (TAG << 20) | 0x1C00_0000);
     w32(SD + SD_CBL, HDA_BLOCKS * half);
     w16(SD + SD_LVI, HDA_BLOCKS - 1);
-    w32(SD + SD_BDPL, BDL);
+    w32(SD + SD_BDPL, dma(BDL));
     w32(SD + SD_BDPU, 0);
     // the DMA position buffer: a second way to read where the stream is
     w32(DPUBASE, 0);
-    w32(DPLBASE, POSBUF | 1);
+    w32(DPLBASE, dma(POSBUF) | 1);
     true
 }
 

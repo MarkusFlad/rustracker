@@ -71,8 +71,9 @@ own, which kept it uncached in the first Full HD run; with write-combining
 through the page tables a full frame takes 4.9 instead of 45.8 ms, and most
 views reach the full 70 frames per second. On an MSI Vector 17 HX AI laptop
 (Core Ultra 9 275HX, 2025) the benchmark scores 247.1 in Full HD, but the
-first run had no sound: its Intel controller reports PCI class 0401 (DSP on),
-which only this version accepts; sound there is still to be tried.
+first runs had no sound: its Intel controller reports PCI class 0401 (DSP on),
+and its firmware lets devices reach only memory mapped for them (pre-boot
+DMA protection). This version handles both; sound there is still to be tried.
 The project's CI runs it in QEMU with the OVMF
 firmware and an emulated HD Audio controller, and with a test program on Linux
 that plays the firmware.

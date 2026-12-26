@@ -405,10 +405,12 @@ unsafe fn udelay(us: u32) {
     }
 }
 
-/// Memory for dos/hda.rs (physical address); the image lies below 4 GB.
-unsafe fn hda_memory(bytes: u32) -> u32 {
-    let _ = bytes; // HDA_MEM holds HDA_MEM_BYTES
-    BASE + (&raw mut HDA_MEM) as u32
+/// Memory for dos/hda.rs that the controller at `bus:dev.f` reaches by DMA: its physical
+/// address, for the processor and for the controller alike (the image lies below 4 GB).
+unsafe fn hda_memory(bus: u32, dev: u32, f: u32, bytes: u32) -> (u32, u32) {
+    let _ = (bus, dev, f, bytes); // HDA_MEM holds HDA_MEM_BYTES, for any controller
+    let p = BASE + (&raw mut HDA_MEM) as u32;
+    (p, p)
 }
 
 /// Pointer for the HD Audio registers at physical address `hi`:`lo` (dos/hda.rs), or 0
