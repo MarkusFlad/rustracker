@@ -6,8 +6,8 @@ Dieses Dokument erzählt, wie die DOS-Edition des Rustrackers auf einem echten P
 lief, dann gemessen und dann Schritt für Schritt schneller wurde. Es beschreibt jede Runde mit
 Messung, Vermutung, Änderung und Ergebnis und hält fest, was wir dabei über den Pentium, über
 Messwerkzeuge und über das Optimieren gelernt haben. Auch die Irrtümer gehören dazu. Am Ende
-steht ein Vergleich mit einem 17 Jahre jüngeren PC, einem Haswell von 2013, und mit einem Laptop
-von 2025.
+steht ein Vergleich mit einem 17 Jahre jüngeren PC, einem Haswell von 2013, und mit zwei Laptops
+von 2012 und 2025.
 
 Wie die DOS-Edition technisch aufgebaut ist (Lader, Protected Mode, Sound Blaster, VGA), steht
 in [DOS.md](DOS.md). Dieses Dokument setzt das nicht voraus, verweist aber an einigen Stellen
@@ -739,7 +739,8 @@ Ansicht auf höchstens 5 % gleich; die Tabellen zeigen den ersten. Alle Gesamtwe
 | Core i7-4770 | UEFI, erste Fassung | 320 × 200, zweifach vergrößert | 620,7 |
 | Core i7-4770 | UEFI | 1920 × 1080 | 109,5 |
 | Core Ultra 9 275HX (2025) | UEFI | 1920 × 1080 | 247,1 |
-| Core i5-3210M (2012), HP-Laptop | UEFI | 1024 × 768 | 130,3 |
+| Core i5-3210M (2012), HP-Laptop | DOS | 320 × 200 | 247,0 |
+| Core i5-3210M (2012), HP-Laptop | UEFI | 1024 × 768 | 130,3 (zweiter Lauf 131,1) |
 
 Vergleichen lassen sich nur Zeilen mit derselben Bildgröße. Die Firmware des HP-Laptops bietet
 nur 1024 × 768 an. Ungefähr vergleichbar wären alle drei UEFI-Rechner mit `/L`: Dann rechnet der
@@ -771,6 +772,35 @@ doppelt so schnell wie der Haswell, in jeder Ansicht zwischen dem 2,0- und dem 2
 - **Beim normalen Abspielen** schafft der Laptop in jeder Ansicht die vollen 70 Bilder pro
   Sekunde, außer dem Mandelbrot-Zoom mit 66; der Haswell schafft beim Würfel und den Voxeln gut
   60 und beim Mandelbrot-Zoom 34.
+
+### Ein HP-Laptop von 2012 unter DOS
+
+Der vierte Rechner, ein HP-Laptop mit **Core i5-3210M** (Ivy Bridge, 2012: zwei Kerne mit je
+zwei Threads, 2,5 GHz, im Turbo 3,1 GHz, 3 MB L3-Cache), lief auch unter DOS. Damit lässt er sich
+direkt mit dem nur ein Jahr jüngeren Haswell vergleichen, einem Desktop-Prozessor (3,4 GHz, im
+Turbo 3,9 GHz):
+
+| Ansicht | Core i7-4770 | Core i5-3210M | |
+|---|---|---|---|
+| Oszilloskop | 460,9 | 485,9 | ×1,05 |
+| Spektrum 2D | 486,6 | 527,6 | ×1,08 |
+| Spektrum 3D | 392,3 | 380,5 | ×0,97 |
+| Mandelbrot | 61,5 | 46,6 | ×0,76 |
+| Würfel | 227,3 | 185,6 | ×0,82 |
+| Voxel | 198,1 | 157,4 | ×0,79 |
+| See | 233,3 | 188,3 | ×0,81 |
+| Demoszene | 504,2 | 554,3 | ×1,10 |
+| **Gesamtwert** | 270,5 | 247,0 | ×0,91 |
+
+- **Wo der Renderer zählt, liegt der Haswell vorn.** Mandelbrot 14,0 statt 19,3 ms, Würfel 2,4
+  statt 3,6, Voxel 3,0 statt 4,5, See 2,2 statt 3,5: das 1,4- bis 1,6-fache. Die
+  Zeitstempelzähler laufen mit 3392 und 2494 MHz, im Verhältnis 1,36; pro Takt bleibt dem
+  Haswell also nur ein kleiner Vorsprung.
+- **Wo das Kopieren zählt, liegt der HP vorn.** Oszilloskop, 2D-Spektrum und Demoszene zeichnen
+  kaum etwas und schreiben vor allem die 64 KB in den VGA-Speicher. Das dauert auf dem HP 1,5 bis
+  1,6 ms (rund 42 MB/s), auf dem Haswell 1,8 bis 1,9 ms. Der alte VGA-Speicher ist auf beiden
+  langsam, beim Laptop nur etwas weniger.
+- **Vom Pentium 133 zum HP** ist der Gesamtwert auf das 28-fache gestiegen (8,91 zu 247,0).
 
 ---
 
@@ -1056,6 +1086,34 @@ VOXEL          0.0  14.1   1.0   1.9   0.3  58.3
 LAKE           0.0   5.7   0.9   2.3   0.3  70.1
 DEMO SCENE     0.0   0.6   1.1   0.7   0.3  70.1
 CUBE DRAW: FACES   2.5  MANDELBROT   9.9  FILL   1.9
+```
+
+### Der HP-Laptop unter DOS (Core i5-3210M, Modus 13h)
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  320 X 200
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE 485.9 477.4     2.1      3      -
+SPECTRUM 2D  527.6 521.4     1.9      2      -
+SPECTRUM 3D  380.5 378.0     2.6      3      -
+MANDELBROT    46.6  37.5    21.5      7   17.2
+CUBE         185.6 168.1     5.4      5   96.6
+VOXEL        157.4 152.7     6.4      8   34.7
+LAKE         188.3 187.0     5.3      6      -
+DEMO SCENE   554.3 545.6     1.8      2      -
+SCORE (GEOMETRIC MEAN OF FPS) 247.0
+
+DOS DETAILS  CPU 2494 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   0.3   0.2   1.5   0.3  70.1
+SPECTRUM 2D    0.0   0.2   0.2   1.5   0.3  70.1
+SPECTRUM 3D    0.0   0.8   0.2   1.6   0.3  70.1
+MANDELBROT     0.0  19.3   0.5   1.6   0.3  36.1
+CUBE           0.0   3.6   0.2   1.6   0.3  70.1
+VOXEL          0.0   4.5   0.2   1.6   0.3  70.1
+LAKE           0.0   3.5   0.2   1.6   0.3  70.1
+DEMO SCENE     0.0   0.1   0.1   1.5   0.3  70.1
+CUBE DRAW: FACES   1.2  MANDELBROT   2.1  FILL   0.2
 ```
 
 ### Der Pentium 133 nach der Aufteilung in `dos/dos.rs` und `dos/play.rs` (Modus 13h)

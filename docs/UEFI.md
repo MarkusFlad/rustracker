@@ -608,12 +608,37 @@ der Konsole und nahm seine Zähler eins zu eins. Rechnet er wie bei EDK2 auf 655
 Millimeter um, springt der Pfeil schon bei der kleinsten Bewegung an den Rand. Seitdem liest das
 Programm die Geräte einzeln und macht die Umrechnung rückgängig, wo sie doch nötig ist (siehe
 [Tastatur, Maus und Dateien](#tastatur-maus-und-dateien)); im Testrahmen scheitert die alte
-Fassung mit `-j` genau so. Ob das auf dem HP die Ursache war, zeigt der nächste Lauf mit den
-Auflösungen und dem größten Schritt im Log.
+Fassung mit `-j` genau so.
 
-Der Benchmark kam in 1024 × 768 auf 130,3. Mit den anderen Rechnern lässt sich das nicht direkt
-vergleichen, weil sie in Full HD gemessen sind, mit 2,6-mal so vielen Pixeln (mehr in
-[PENTIUM.md](PENTIUM.md#ein-laptop-von-2025)).
+Mit der neuen Fassung ging die Maus auf dem HP:
+
+```
+Pointer devices from the firmware: 1 relative (mouse), 0 absolute (touch)
+Mice one by one, counts per mm 4/4/0 (x/y/wheel)
+Mouse: 16 clicks, largest step 74 counts.
+```
+
+Das Gerät meldet 4 Zähler pro Millimeter und kein Rad. Die größte Bewegung eines Aufrufs waren
+74 Zähler; über einen gemeinsamen Zeiger nach EDK2-Art wären daraus 74 × 65536 / 4, gut 1,2
+Millionen geworden, und schon ein einzelner Zähler hätte 16384 bedeutet.
+
+Beim ersten Lauf hing zusätzlich eine USB-Maus am Laptop; daher kamen die zwei Geräte. Mit ihr
+sieht das Log so aus:
+
+```
+Pointer devices from the firmware: 2 relative (mouse), 0 absolute (touch)
+Mice one by one, counts per mm 4/4/0, 8/8/0 (x/y/wheel)
+Mouse: 6 clicks, largest step 116 counts.
+```
+
+Das Touchpad meldet 4 Zähler pro Millimeter, die USB-Maus 8. Ein Rad meldet die Firmware bei
+keinem der beiden (Auflösung 0), und tatsächlich tut das Mausrad hier nichts. Auf dem Haswell
+dagegen regelt es die Lautstärke; dessen Firmware liefert das Rad also mit.
+
+Der Benchmark kam in 1024 × 768 auf 130,3, im zweiten Lauf auf 131,1. Mit den anderen Rechnern lässt sich das nicht direkt
+vergleichen, weil sie in Full HD gemessen sind, mit 2,6-mal so vielen Pixeln. Unter DOS in
+320 × 200 kam der HP auf 247,0, der Haswell dort auf 270,5 (mehr in
+[PENTIUM.md](PENTIUM.md#ein-hp-laptop-von-2012-unter-dos)).
 
 ## Grenzen
 
