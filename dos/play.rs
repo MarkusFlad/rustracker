@@ -8,6 +8,8 @@
 //! * `log_byte(b)`: one byte of the messages.
 //! * `next_key() -> i32`: the next key as a set-1 make code, plus `KEY_EXT` for the
 //!   extended keys (arrows), or -1.
+//! * `next_click() -> i32`: a click of the mouse as frame column times 65536 plus row, or
+//!   -1 (always in DOS, which has no mouse).
 //! * `present(fb, frame, bench) -> (f64, f64, bool)`: puts the renderer's 320 x 200 RGBA
 //!   frame on the screen. Returns the time stamp after the conversion, the one after the
 //!   wait for the screen (both from [`tsc`]) and whether it waited.
@@ -25,7 +27,7 @@
 use super::*;
 use crate::api::*;
 use crate::gfx::TextBuf;
-use crate::vis::ACT_BENCH;
+use crate::vis::{ACT_BENCH, ACT_PLAY, ACT_SEEK, ACT_STOP};
 use crate::vis_bench::{BENCH_N, SC_CUBE, SC_NAMES};
 
 /// Frames per block of the output buffer = one renderer slot.
@@ -207,6 +209,10 @@ pub(super) unsafe fn main_loop() -> bool {
         let k = next_key();
         if k >= 0 && handle_key((k % KEY_EXT) as u32, k >= KEY_EXT) {
             return true;
+        }
+        let p = next_click();
+        if p >= 0 {
+            handle_click(p >> 16, p & 0xFFFF);
         }
         let c1 = tsc();
         if peek32(&raw const PEND_READY) != 0 {
@@ -461,16 +467,9 @@ pub(super) unsafe fn handle_key(code: u32, ext: bool) -> bool {
         return false;
     }
     if code == 0x39 {
-        let p = peek32(&raw const PAUSED) ^ 1;
-        poke32(&raw mut PAUSED, p);
-        vis_set_playing(if p != 0 { 0 } else { 1 });
+        toggle_pause();
     } else if code == 0x1F {
-        poke32(&raw mut PAUSED, 1);
-        irq_disable();
-        mp_set_position(0);
-        irq_enable();
-        vis_set_playing(0);
-        vis_event(2);
+        stop();
     } else if code == 0x2F {
         vis_key(118); // v: next view
     } else if code == 0x04 {
@@ -483,6 +482,46 @@ pub(super) unsafe fn handle_key(code: u32, ext: bool) -> bool {
         vis_key(102); // f: view only (no bar and panel)
     }
     false
+}
+
+/// Carries out a click at column `x`, row `y` of the frame: the renderer's buttons (play,
+/// stop, view, 3D, colours, coarse/fine, view only), its order list (jump there) and closing
+/// the benchmark result. FILE and LOOP have nothing to do here: there is no file dialog, and
+/// the song always repeats.
+pub(super) unsafe fn handle_click(x: i32, y: i32) {
+    let act = vis_pointer(x, y);
+    if act == ACT_PLAY {
+        toggle_pause();
+    } else if act == ACT_STOP {
+        stop();
+    } else if act == ACT_SEEK {
+        seek(vis_action_arg() as u32);
+    }
+}
+
+/// Pauses or plays on (space, the play button).
+unsafe fn toggle_pause() {
+    let p = peek32(&raw const PAUSED) ^ 1;
+    poke32(&raw mut PAUSED, p);
+    vis_set_playing(if p != 0 { 0 } else { 1 });
+}
+
+/// Stops and goes back to the start of the song (s, the stop button).
+unsafe fn stop() {
+    poke32(&raw mut PAUSED, 1);
+    irq_disable();
+    mp_set_position(0);
+    irq_enable();
+    vis_set_playing(0);
+    vis_event(2);
+}
+
+/// Jumps to song position `o` (the order list).
+unsafe fn seek(o: u32) {
+    irq_disable();
+    mp_set_position(o);
+    irq_enable();
+    vis_event(2);
 }
 
 /// One step louder (`up`) or quieter; the new volume is shown on the screen for a moment.

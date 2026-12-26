@@ -52,6 +52,12 @@ Keys:     Esc        quit
           F          view only (without bar and table)
           B          benchmark (B again cancels, any key closes the table)
 
+Mouse:    If the firmware offers a mouse (or a touchscreen), it works the
+          buttons at the top and the position list like in the browser;
+          the wheel sets the volume. RTRACK.LOG says which pointer devices
+          the firmware has (a USB mouse usually works, a laptop's touchpad
+          often not).
+
 Each run writes its messages to RTRACK.LOG next to the program, a benchmark
 also its table to BENCH.TXT.
 

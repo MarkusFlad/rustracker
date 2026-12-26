@@ -29,6 +29,12 @@
  *                 class 0401 (DSP on) and its registers above 4 GB, after an NVIDIA HDMI
  *                 controller at 01:00.1 whose codec does not answer; both with PCI I/O,
  *                 and DMA protection: the Intel controller reaches only memory mapped for it
+ *     -M EVENTS   a mouse: ms:dx,dy,button[,wheel];... (counts as from the firmware, button
+ *                 1 down, 0 up); the console's handle gets the combined pointer as with EDK2
+ *     -X EVENTS   a touchscreen instead: ms:x,y,touch;... (positions 0 to 4095 across the
+ *                 screen, touch 1 or 0)
+ *     -S MS       expect silence from MS on (a click paused the song)
+ *     -C          expect the mouse pointer in the last picture, where the events took it
  *     -o FILE     the last picture as PPM
  *
  * Exit code: the program's status, or 100 + n if a check fails.
@@ -126,8 +132,10 @@ static uint64_t played;   /* bytes of the stream played so far */
 static uint32_t sums[8];
 static int seen[8];
 static long stale, blocks_played, loud_frames, frames_out;
+static double last_loud_us;  /* when a loud frame was last played */
 static FILE *wav;
 static uint32_t dac_amp = 0xFFFF, dac_stream = 0xFFFF, dac_fmt, pin_ctl, verbs;
+static uint32_t amp_first = 0xFFFF; /* the DAC's first output amplifier setting */
 
 static uint32_t rd32(uint32_t off) { uint32_t v; memcpy(&v, bar + off, 4); return v; }
 static void wr32(uint32_t off, uint32_t v) { memcpy(bar + off, &v, 4); }
@@ -157,7 +165,11 @@ static uint32_t codec(uint32_t verb) {
     if ((verb >> 28) != CAD) return 0;
     uint32_t v4 = pay >> 16;
     if (v4 == 0x2) { if (nid == 2) dac_fmt = pay & 0xFFFF; return 0; }
-    if (v4 == 0x3) { if (nid == 2 && (pay & 0x8000)) dac_amp = pay & 0x7F; return 0; }
+    if (v4 == 0x3) {
+        if (nid == 2 && (pay & 0x8000)) dac_amp = pay & 0x7F;
+        if (amp_first == 0xFFFF) amp_first = dac_amp;
+        return 0;
+    }
     uint32_t id = pay >> 8, data = pay & 0xFF;
     if (id == 0xF00) return param(nid, data);
     if (id == 0xF02) return nid == 3 && data == 0 ? 0x02 : 0;
@@ -230,7 +242,7 @@ static void hda_advance(void) {
         for (uint32_t i = 0; i + 4 <= n; i += 4) {
             int16_t s[2];
             memcpy(s, buf + off + i, 4);
-            if (abs(s[0]) > 300 || abs(s[1]) > 300) loud_frames++;
+            if (abs(s[0]) > 300 || abs(s[1]) > 300) loud_frames++, last_loud_us = now_us();
             frames_out++;
         }
         if (wav) fwrite(buf + off, 1, n, wav);
@@ -670,6 +682,56 @@ static STATUS EFIAPI gop_blt(void *t, uint32_t *buf, uint32_t op, uint64_t sx, u
     return OK;
 }
 
+/* ------------------------------------------------------------------ mouse */
+
+static const Guid SIMPLE_POINTER_GUID = {0x31878C87, 0x0B75, 0x11D5, {0x9A, 0x4F, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D}};
+static struct { long ms; int dx, dy, b, dz; } mev[64];
+static int n_mev, next_mev, mouse_on, expect_cursor;
+static long silence_ms = -1;
+static int m_dx, m_dy, m_dz, m_left, m_changed, m_presses;
+static int touch_on, t_x, t_y; /* -X: a touchscreen, its last position */
+typedef struct { uint64_t rx, ry, rz; uint8_t left, right; } PointerMode;
+static PointerMode pointer_mode = {8, 8, 0, 1, 1};
+typedef struct { int32_t dx, dy, dz; uint8_t left, right; } PointerState;
+static void mouse_advance(void) {
+    while (next_mev < n_mev && (now_us() - t_start) / 1000 >= mev[next_mev].ms) {
+        m_dx += mev[next_mev].dx, m_dy += mev[next_mev].dy, m_dz += mev[next_mev].dz;
+        t_x = mev[next_mev].dx, t_y = mev[next_mev].dy;
+        if (mev[next_mev].b && !m_left) m_presses++;
+        m_left = mev[next_mev].b;
+        m_changed = 1;
+        printf("[harness] mouse %d,%d button %d at %.0f ms\n", mev[next_mev].dx, mev[next_mev].dy, m_left, (now_us() - t_start) / 1000);
+        next_mev++;
+    }
+}
+static STATUS EFIAPI sp_reset(void *p, uint8_t e) { (void)p; (void)e; m_dx = m_dy = m_dz = 0; return OK; }
+static STATUS EFIAPI sp_get_state(void *p, PointerState *st) {
+    (void)p;
+    mouse_advance();
+    if (!m_changed) return E_NOT_READY;
+    st->dx = m_dx, st->dy = m_dy, st->dz = m_dz, st->left = (uint8_t)m_left, st->right = 0;
+    m_dx = m_dy = m_dz = 0, m_changed = 0;
+    return OK;
+}
+static struct { void *reset, *get_state, *wait; PointerMode *mode; } pointer = {(void *)sp_reset, (void *)sp_get_state, 0, &pointer_mode};
+
+/* -X: the same events as positions of a touchscreen (absolute pointer) */
+static const Guid ABSOLUTE_POINTER_GUID = {0x8D59D32B, 0xC655, 0x4AE9, {0x9B, 0x15, 0xF2, 0x59, 0x04, 0x99, 0x2A, 0x43}};
+typedef struct { uint64_t min[3], max[3]; uint32_t attributes; } AbsoluteMode;
+static AbsoluteMode absolute_mode = {{0, 0, 0}, {4095, 4095, 0}, 0};
+typedef struct { uint64_t x, y, z; uint32_t buttons; } AbsoluteState;
+static STATUS EFIAPI ap_get_state(void *p, AbsoluteState *st) {
+    (void)p;
+    mouse_advance();
+    if (!m_changed) return E_NOT_READY;
+    st->x = (uint64_t)t_x, st->y = (uint64_t)t_y, st->z = 0, st->buttons = (uint32_t)m_left;
+    m_changed = 0;
+    return OK;
+}
+static struct { void *reset, *get_state, *wait; AbsoluteMode *mode; } touch = {(void *)sp_reset, (void *)ap_get_state, 0, &absolute_mode};
+#define CI_HANDLE ((void *)0x30)
+#define MOUSE_HANDLE ((void *)0x31)
+
 /* the picture: black around it, every pixel of the frame a uniform square, not all one colour */
 static void check_picture(const uint32_t *p, const ModeInfo *m, const char *ppm) {
     int fw = 320, fh = 200, s = 1;
@@ -691,6 +753,21 @@ static void check_picture(const uint32_t *p, const ModeInfo *m, const char *ppm)
     if (outside) fail("pixels outside the picture");
     if (uneven) fail("enlarged pixels are not uniform");
     if (colours < 1000) fail("the picture is (almost) one colour");
+    if (expect_cursor) { /* the arrow's tip black, inside it white, where the events took it */
+        double fx = fw / 2, fy = fh / 2; /* from the middle, a count is a screen pixel */
+        for (int i = 0; i < next_mev; i++) {
+            if (touch_on) /* the touch area is the whole screen */
+                fx = ((double)mev[i].dx * m->w / 4095 - ox) / s, fy = ((double)mev[i].dy * m->h / 4095 - oy) / s;
+            else
+                fx += (double)mev[i].dx / s, fy += (double)mev[i].dy / s;
+            fx = fx < 0 ? 0 : fx > fw - 1 ? fw - 1 : fx;
+            fy = fy < 0 ? 0 : fy > fh - 1 ? fh - 1 : fy;
+        }
+        int tx = ox + (int)fx * s, ty = oy + (int)fy * s;
+        uint32_t tip = p[ty * m->stride + tx] & 0xFFFFFF, in = p[(ty + 3 * s) * m->stride + tx + s] & 0xFFFFFF;
+        printf("[harness] pointer expected at %d,%d: tip %06X, inside %06X\n", tx, ty, tip, in);
+        if (tip != 0 || in != 0xFFFFFF) fail("no mouse pointer where it should be");
+    }
     if (ppm) {
         FILE *f = fopen(ppm, "wb");
         fprintf(f, "P6 %u %u 255\n", m->w, m->h);
@@ -858,6 +935,13 @@ static void pci_io_setup(void) {
 }
 static STATUS EFIAPI locate_handle_buffer(uint32_t type, const Guid *g, void *key, uint64_t *n, void ***buf) {
     (void)key;
+    if (mouse_on && type == 2 && !memcmp(g, touch_on ? &ABSOLUTE_POINTER_GUID : &SIMPLE_POINTER_GUID, 16)) {
+        *buf = malloc(2 * sizeof(void *)); /* as EDK2: the combined pointer and the mouse */
+        (*buf)[0] = CI_HANDLE;
+        (*buf)[1] = MOUSE_HANDLE;
+        *n = 2;
+        return OK;
+    }
     if (!laptop || type != 2 || memcmp(g, &PCI_IO_GUID, 16)) return E_NOT_FOUND;
     *buf = malloc(2 * sizeof(void *));
     (*buf)[0] = (void *)0x10;
@@ -867,6 +951,14 @@ static STATUS EFIAPI locate_handle_buffer(uint32_t type, const Guid *g, void *ke
 }
 
 static STATUS EFIAPI handle_protocol(void *h, const Guid *g, void **out) {
+    if (mouse_on && !touch_on && (h == CI_HANDLE || h == MOUSE_HANDLE) && !memcmp(g, &SIMPLE_POINTER_GUID, 16)) {
+        *out = &pointer;
+        return OK;
+    }
+    if (touch_on && (h == CI_HANDLE || h == MOUSE_HANDLE) && !memcmp(g, &ABSOLUTE_POINTER_GUID, 16)) {
+        *out = &touch;
+        return OK;
+    }
     if (laptop && (h == (void *)0x10 || h == (void *)0x11) && !memcmp(g, &PCI_IO_GUID, 16)) {
         *out = &pci_ios[(uintptr_t)h - 0x10];
         return OK;
@@ -884,6 +976,17 @@ static STATUS EFIAPI locate_protocol(const Guid *g, void *reg, void **out) {
 static void report(STATUS status) {
     set_itimer(0);
     printf("\n[harness] status %llu, %ld timer ticks", (unsigned long long)status, ticks);
+    if (mouse_on) {
+        char want[64];
+        printf(" (mouse: %d presses)", m_presses);
+        if (!strstr(console, touch_on ? "Pointer devices from the firmware: 0 relative (mouse), 1 absolute (touch)" : "Pointer devices from the firmware: 1 relative (mouse), 0 absolute (touch)")) fail("the mouse was not found");
+        snprintf(want, sizeof want, "Mouse: %d click%s.", m_presses, m_presses == 1 ? "" : "s");
+        if (status == 0 && !strstr(console, want)) fail("not every press of the button counted as a click");
+        int wheel = 0;
+        for (int i = 0; i < next_mev && !touch_on; i++) wheel += mev[i].dz;
+        if (hda_on && wheel > 0 && !(dac_amp > amp_first)) fail("the wheel did not make it louder");
+        if (hda_on && wheel < 0 && !(dac_amp < amp_first)) fail("the wheel did not make it quieter");
+    } else if (status == 0 && !strstr(console, "No pointer device from the firmware")) fail("a pointer device where there is none");
     if (hda_on) {
         printf(", %u verbs, DAC stream %02X format %04X amp %u, pin %02X\n", verbs, dac_stream, dac_fmt, dac_amp, pin_ctl);
         printf("[harness] HD Audio played %ld blocks, %ld frames (%ld loud), %ld blocks not refilled\n", blocks_played, frames_out, loud_frames, stale);
@@ -894,6 +997,12 @@ static void report(STATUS status) {
         if (loud_frames < frames_out / 4) fail("the stream is mostly silent");
         if (stale) fail("blocks were played twice without being refilled");
         if (running) fail("the stream still runs");
+        if (silence_ms >= 0) {
+            double last = (last_loud_us - t_start) / 1000;
+            printf("[harness] last loud frame at %.0f ms\n", last);
+            if (last > silence_ms + 600) fail("still loud after the click that should pause it");
+            if (last < silence_ms - 600) fail("silent before the click");
+        }
         if (laptop) {
             const char *nv = strstr(console, "HD Audio at 01:00.1 (10DE:22E9): DMA through PCI I/O, codecs 0001, codec 0 (0000:0000) does not answer");
             const char *in = strstr(console, "HD Audio at 80:1F.3 (8086:7F50, with DSP): DMA through PCI I/O, codecs 0004");
@@ -942,6 +1051,22 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-s")) pad = atoi(v), i++;
         else if (!strcmp(a, "-t")) timer_us = atol(v), i++;
         else if (!strcmp(a, "-o")) ppm = v, i++;
+        else if (!strcmp(a, "-M") || !strcmp(a, "-X")) {
+            mouse_on = 1;
+            touch_on = a[1] == 'X';
+            for (const char *q = v; q && *q && n_mev < 64;) {
+                int k = 0;
+                mev[n_mev].dz = 0;
+                if (sscanf(q, "%ld:%d,%d,%d%n", &mev[n_mev].ms, &mev[n_mev].dx, &mev[n_mev].dy, &mev[n_mev].b, &k) < 4) { fprintf(stderr, "bad -M\n"); return 99; }
+                q += k;
+                if (*q == ',') { int k2 = 0; sscanf(q + 1, "%d%n", &mev[n_mev].dz, &k2); q += 1 + k2; }
+                n_mev++;
+                if (*q == ';') q++;
+            }
+            i++;
+        }
+        else if (!strcmp(a, "-S")) silence_ms = atol(v), i++;
+        else if (!strcmp(a, "-C")) expect_cursor = 1;
         else if (!strcmp(a, "-a")) hda_setup(0);
         else if (!strcmp(a, "-A")) hda_setup(1);
         else if (!strcmp(a, "-u")) uc_over_fb = 1;
@@ -1025,6 +1150,7 @@ int main(int argc, char **argv) {
     con_out.f[6] = (void *)out_ok;
     con_out.f[8] = (void *)out_cursor;
     con_out.mode = &text_mode;
+    st.cih = CI_HANDLE;
     st.ci = &con_in;
     st.co = &con_out;
     st.rt = &rs;

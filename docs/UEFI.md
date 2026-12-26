@@ -52,7 +52,8 @@ Damit es nicht zwei Kopien gibt, die auseinanderlaufen, steht der gemeinsame Tei
 | Funktion | DOS | UEFI |
 |---|---|---|
 | `log_byte` | Puffer im konventionellen Speicher, den der Lader ausgibt | Puffer, am Ende auf die Konsole und in `RTRACK.LOG` |
-| `next_key` | Scancodes vom Tastatur-Controller | Tasten der Firmware, übersetzt in dieselben Scancodes |
+| `next_key` | Scancodes vom Tastatur-Controller | Tasten der Firmware, übersetzt in dieselben Scancodes; Schritte des Mausrads als Lautstärketasten |
+| `next_click` | keiner (keine Maus) | Klick der Maus oder Berührung, an der Stelle des Zeigers im Bild |
 | `present` | Palette, Umrechnung, Strahlrücklauf, VGA-Speicher | Änderungen suchen, höchstens 70 Bilder pro Sekunde, Pixelformat, Framebuffer |
 | `RETRACE` | ja: die Spalte 70HZ des Benchmarks zählt ganze Bildwechsel | nein: ein Bild dauert mindestens 1/70 s |
 | `block_position` | DMA-Zähler oder Timer 0 | Zeitstempelzähler (nur ohne Ton) |
@@ -278,7 +279,7 @@ zeigen, einen von 4 MB (BAR0) und die Aperture bei `e0000000`, als „prefetchab
 damit für Write-Combining geeignet. Wo DSM und GSM liegen, steht in den Registern BDSM und BGSM
 der Host-Bridge (Gerät 00:00.0, Offset B0h und B4h).
 
-## Tastatur und Dateien
+## Tastatur, Maus und Dateien
 
 Die Tastatur liest das Programm über die Textkonsole der Firmware (`ReadKeyStroke`). Sie
 liefert Zeichen und für Pfeile und Escape eigene Codes. `key_code` übersetzt beides in die
@@ -286,6 +287,46 @@ Scancodes der DOS-Edition, sodass `handle_key` aus `play.rs` unverändert bleibt
 Die Firmware nimmt meist die amerikanische Tastaturbelegung an. Die Tasten + und - einer
 deutschen Tastatur kommen dann als `]` und `/` an, weil sie dort liegen; beide regeln deshalb
 ebenfalls die Lautstärke.
+
+Die Maus kommt ebenfalls von der Firmware. UEFI kennt dafür zwei Protokolle: das
+`EFI_SIMPLE_POINTER_PROTOCOL` für Mäuse und Touchpads, die Bewegungen melden, und das
+`EFI_ABSOLUTE_POINTER_PROTOCOL` für Touchscreens und Touchpads, die Positionen melden. Die
+Firmware fasst meist alle Geräte einer Art in einem Zeiger auf dem Handle der Konsoleneingabe
+zusammen, auch Mäuse, die erst später eingesteckt werden. Diesen nimmt das Programm, sonst bis
+zu vier Geräte jeder Art. Wie viele es gibt, steht im Log:
+
+```
+Pointer devices from the firmware: 1 relative (mouse), 0 absolute (touch)
+```
+
+oder `No pointer device from the firmware (mouse, touchpad, touchscreen)`. Am Ende folgt
+`Mouse: 3 clicks.`
+
+`next_click` fragt die Geräte einmal pro Bild ab. Eine Bewegung um einen Zähler der Maus
+verschiebt den Zeiger um ein Pixel des Bildschirms, wie bei Betriebssystemen ohne
+Beschleunigung; bei Touchscreens deckt die Fläche den ganzen Bildschirm ab. Drückt man die
+linke Taste (oder berührt den Schirm), geht die Stelle im Bild an `Vis::pointer`, genau wie in
+der Web- und der Framebuffer-Fassung. Das bedient die Knöpfe oben (Pause, Stopp, Ansicht, 3D,
+Farben, grob/fein, nur Ansicht), springt in der Order-Liste an eine Stelle und schließt die
+Tabelle des Benchmarks. FILE und LOOP haben hier nichts zu tun, denn es gibt keinen Dateidialog,
+und der Song wiederholt sich ohnehin. Das Mausrad regelt die Lautstärke wie + und −.
+
+Einen Mauszeiger der Hardware hat GOP nicht. Das Programm zeichnet deshalb selbst einen Pfeil
+(12 × 19 Pixel des Bildes, schwarz umrandet und weiß gefüllt), und zwar erst beim Schreiben in
+den Framebuffer: `SHOWN` bleibt das Bild des Renderers ohne Pfeil. Bewegt sich der Zeiger,
+markiert `cursor_rows` die Zeilen unter seiner alten und neuen Stelle als geändert, und
+`show_row` legt den Pfeil beim Umrechnen über die Pixel. So kostet ein ruhender Zeiger nichts,
+und der Renderer merkt von ihm nichts. Nach drei Sekunden ohne Bewegung verschwindet der Pfeil,
+ebenso während der Benchmark misst.
+
+Ob die Maus geht, hängt von der Firmware ab. Eine USB-Maus dürfte meist gehen, weil die Firmware
+ihren USB-Treiber ohnehin für den Stick braucht. Das Touchpad eines heutigen Laptops hängt
+dagegen meist an I²C, und dafür haben viele Firmwares keinen Treiber. Ganz ohne die Firmware
+ginge es nur mit eigenen Treibern: für PS/2 (Ports 60h und 64h) wären das einige hundert
+Zeilen, aber nur für PCs mit PS/2-Buchse, und der Tastaturtreiber der Firmware liest denselben
+Controller. Für USB bräuchte es einen xHCI-Treiber mit Hubs und HID, einige tausend Zeilen, und
+die Firmware verlöre dabei den Stick, auf den das Programm am Ende schreibt. Für das
+I²C-Touchpad kämen Intels I²C-Controller und die ACPI-Tabellen des Geräts dazu.
 
 Dateien liest und schreibt das Programm über das Dateisystem des Geräts, von dem es gestartet
 wurde. Den eigenen Ordner findet es im Gerätepfad des Abbilds (Knoten vom Typ 4/4, zum Beispiel
@@ -314,7 +355,10 @@ Codec (DAC 2 an Line-Out 3, wie QEMUs `hda-output`). Mit `-A` steht derselbe Con
 auf dem MSI-Laptop: als Intel 7F50 auf 80:1F.3 mit Klasse 0401h und Registern oberhalb von 4 GB,
 und davor auf 01:00.1 ein NVIDIA-Controller, dessen Codec nicht antwortet. Beide gibt es auch
 als PCI I/O, und der Intel-Controller erreicht wie dort nur Speicher, den das Programm für ihn
-freigegeben hat; alles andere gilt als gesperrt. Sein Ausgabestrom „spielt“ den Puffer in
+freigegeben hat; alles andere gilt als gesperrt. Mit `-M` kommt eine Maus dazu, deren
+Bewegungen, Tasten und Radschritte nach Fahrplan kommen, mit `-X` stattdessen ein Touchscreen.
+`-S` erwartet Stille ab einem Zeitpunkt (ein Klick hat auf Pause geschaltet), `-C` den Pfeil im
+letzten Bild an der Stelle, an die der Fahrplan ihn gebracht hat. Sein Ausgabestrom „spielt“ den Puffer in
 Echtzeit ab, schreibt ihn auf Wunsch als WAV und zählt Blöcke, die zweimal unverändert
 drankommen, also nicht rechtzeitig nachgemischt wurden. Der Testrahmen prüft das Bild
 (Größe laut Meldungen, schwarzer Rand, gleichmäßig vergrößerte Pixel, nicht einfarbig), die MTRR
@@ -322,7 +366,11 @@ und den Ton (DAC auf Strom 1,
 Line-Out an, gleiche Formate, genug Klang, kein Block doppelt), bei `-A` außerdem, dass der
 NVIDIA-Controller zuerst versucht und der Intel-Controller genommen wurde, dass dessen Link
 ohne dynamisches Clock-Gating aus dem Reset kam, dass kein DMA außerhalb der freigegebenen
-Puffer lag und dass am Ende jede Freigabe zurückgegeben ist. Was er abspielt, korreliert mit dem nativen
+Puffer lag und dass am Ende jede Freigabe zurückgegeben ist, mit Maus, dass jeder Druck auf die
+Taste als Klick gezählt wurde und das Rad die Lautstärke in die richtige Richtung verstellt hat.
+In der CI fährt die Maus in die Ecke, dann auf den Pausenknopf, klickt nach 1,5 Sekunden und
+dreht das Rad zwei Schritte zurück; der Touchscreen tippt dasselbe in 320 × 200, vergrößert und
+nur mit `Blt`. Was er abspielt, korreliert mit dem nativen
 Gleitkomma-Rendern des Songs zu 0,9995.
 
 **QEMU mit OVMF (`uefi/qemu_test.sh`, nur in der CI).** Die CI startet `BOOTX64.EFI` von einem

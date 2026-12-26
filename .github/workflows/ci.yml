@@ -257,6 +257,15 @@ jobs:
         # controller reaches only buffers mapped for it through PCI I/O
         run: |
           uefi/out/harness vol -c 'x.efi /T4' -A -k '2000:+,3000:-'
+      - name: Harness with a mouse, a click on the pause button and the wheel
+        # into the corner, onto the pause button (20, 12), click at 1.5 s: silent from then
+        # on; two wheel steps down make it quieter; the pointer is drawn where it should be
+        run: |
+          uefi/out/harness vol -c 'x.efi /T3' -a -M '500:-5000,-5000,0;800:20,12,0;1500:0,0,1;1600:0,0,0;1800:5,0,0,-2' -S 1500 -C
+      - name: Harness with a touchscreen, 320 x 200 (/L) enlarged, Blt only
+        # a touch on the pause button at 1.5 s, positions across the whole screen
+        run: |
+          uefi/out/harness vol -c 'x.efi /T3 /L' -a -f 3 -X '600:134,452,0;1500:134,452,1;1600:134,452,0' -S 1500 -C
       - name: Harness, 320 x 200 (/L) with HD Audio, Blt only
         run: |
           uefi/out/harness vol -c 'x.efi /T4 /L' -a -f 3

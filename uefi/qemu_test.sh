@@ -71,7 +71,7 @@ rm -rf "$VOL"
 echo "QEMU exit code $R"
 # the program's messages: in the serial console (firmware text without escape sequences)
 tr -d '\033' < "$OUT/serial.txt" | sed 's/\[[0-9;]*[A-Za-z]//g' | tr -d '\r' > "$OUT/serial-clean.txt"
-grep -a -E "RUSTRACKER|HD Audio|Screen|Stopped|timer|codec|sound|Bye" "$OUT/serial-clean.txt" || true
+grep -a -E "RUSTRACKER|HD Audio|Screen|Stopped|timer|codec|sound|Pointer|pointer|Mouse|Bye" "$OUT/serial-clean.txt" || true
 grep -a -q "Bye!" "$OUT/serial-clean.txt" || { echo "the program did not finish"; exit 1; }
 case "$OPTS" in
 */N*) grep -a -q "blocks (timer event)" "$OUT/serial-clean.txt" || { echo "no clock without sound"; exit 1; } ;;

@@ -114,6 +114,18 @@ static PCI_IO_GUID: Guid = Guid {
     c: 0x4CA5,
     d: [0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A],
 };
+static SIMPLE_POINTER_GUID: Guid = Guid {
+    a: 0x3187_8C87,
+    b: 0x0B75,
+    c: 0x11D5,
+    d: [0x9A, 0x4F, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D],
+};
+static ABSOLUTE_POINTER_GUID: Guid = Guid {
+    a: 0x8D59_D32B,
+    b: 0xC655,
+    c: 0x4AE9,
+    d: [0x9B, 0x15, 0xF2, 0x59, 0x04, 0x99, 0x2A, 0x43],
+};
 const BY_PROTOCOL: u32 = 2;
 const BOOT_SERVICES_DATA: u32 = 4;
 const PCI_IO_COMMON_BUFFER: u32 = 2;
@@ -433,6 +445,50 @@ unsafe fn udelay(us: u32) {
     while rt_tsc() < end {}
 }
 
+/// EFI_SIMPLE_POINTER_PROTOCOL: a mouse (or a touchpad that behaves like one).
+#[repr(C)]
+struct SimplePointer {
+    reset: extern "efiapi" fn(*mut SimplePointer, u8) -> Status,
+    get_state: extern "efiapi" fn(*mut SimplePointer, *mut PointerState) -> Status,
+    wait_for_input: usize,
+    mode: usize,
+}
+
+/// Movement since the last call in counts (z: the wheel), and the buttons now.
+#[repr(C)]
+struct PointerState {
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    left: u8,
+    right: u8,
+}
+
+/// EFI_ABSOLUTE_POINTER_PROTOCOL: a touchscreen or a touchpad that reports positions.
+#[repr(C)]
+struct AbsolutePointer {
+    reset: extern "efiapi" fn(*mut AbsolutePointer, u8) -> Status,
+    get_state: extern "efiapi" fn(*mut AbsolutePointer, *mut AbsoluteState) -> Status,
+    wait_for_input: usize,
+    mode: *const AbsoluteMode,
+}
+
+#[repr(C)]
+struct AbsoluteMode {
+    min: [u64; 3],
+    max: [u64; 3],
+    attributes: u32,
+}
+
+/// Position, and the buttons (bit 0: touching, or the first button).
+#[repr(C)]
+struct AbsoluteState {
+    x: u64,
+    y: u64,
+    z: u64,
+    buttons: u32,
+}
+
 // Buffers mapped for the HD Audio controller through the firmware's PCI I/O protocol.
 static mut DMA_IO: usize = 0; // its PCI I/O protocol, 0 if nothing is mapped
 static mut DMA_MAP: usize = 0;
@@ -558,9 +614,291 @@ unsafe fn irq_enable() {
     ((*BS).restore_tpl)(OLD_TPL);
 }
 
+// ------------------------------------------------------------------ mouse
+
+/// Pointer devices polled (protocols), at most [`MICE_N`] of each kind.
+const MICE_N: usize = 4;
+static mut MICE: [usize; MICE_N] = [0; MICE_N];
+static mut N_MICE: usize = 0;
+static mut TOUCH: [usize; MICE_N] = [0; MICE_N];
+static mut N_TOUCH: usize = 0;
+/// Devices behind them (without the firmware's combined pointer on the console's handle).
+static mut DEVICES: usize = 0;
+/// Buttons held down: one bit per polled device (mice from bit 0, touch from bit 8).
+static mut HELD: u32 = 0;
+static mut CLICKS: u32 = 0;
+/// Wheel steps not yet turned into volume keys.
+static mut WHEEL: i32 = 0;
+/// The mouse pointer in frame pixels, the time stamp of its last movement, and where it is
+/// on the screen (`CUR_ON`: drawn).
+static mut CUR_X: f64 = 0.0;
+static mut CUR_Y: f64 = 0.0;
+static mut CUR_T: f64 = 0.0;
+static mut CUR_ON: bool = false;
+static mut CUR_SX: i32 = 0;
+static mut CUR_SY: i32 = 0;
+/// The pointer hides after this long without movement.
+const CUR_HIDE_MS: f64 = 3000.0;
+/// The arrow, 12 x 19 frame pixels, tip at the top left: X black, o white.
+const CUR_W: i32 = 12;
+const CUR_H: i32 = 19;
+static CURSOR: &[u8; 228] = b"\
+X...........\
+XX..........\
+XoX.........\
+XooX........\
+XoooX.......\
+XooooX......\
+XoooooX.....\
+XooooooX....\
+XoooooooX...\
+XooooooooX..\
+XoooooooooX.\
+XooooooXXXXX\
+XoooXooX....\
+XooXXooX....\
+XoX..XooX...\
+XX...XooX...\
+X.....XooX..\
+......XooX..\
+.......XX...";
+
+/// Finds the firmware's pointer devices and writes them into the log. The firmware usually
+/// combines all of them in one pointer on the console's input handle (also mice plugged in
+/// later); the program takes that one, else up to four devices of each kind.
+unsafe fn mouse_init() {
+    N_MICE = 0;
+    N_TOUCH = 0;
+    DEVICES = 0;
+    let n = pointers(&SIMPLE_POINTER_GUID, true);
+    let t = pointers(&ABSOLUTE_POINTER_GUID, false);
+    let mut i = 0;
+    while i < N_MICE {
+        let p = MICE[i] as *mut SimplePointer;
+        ((*p).reset)(p, 0);
+        i += 1;
+    }
+    i = 0;
+    while i < N_TOUCH {
+        let p = TOUCH[i] as *mut AbsolutePointer;
+        ((*p).reset)(p, 0);
+        i += 1;
+    }
+    CUR_X = (FRAME_W / 2) as f64;
+    CUR_Y = (FRAME_H / 2) as f64;
+    if n + t == 0 {
+        log(b"No pointer device from the firmware (mouse, touchpad, touchscreen)\r\n");
+        return;
+    }
+    log(b"Pointer devices from the firmware: ");
+    log_dec(n as u32);
+    log(b" relative (mouse), ");
+    log_dec(t as u32);
+    log(b" absolute (touch)\r\n");
+    CUR_T = rt_tsc(); // show the pointer for a moment
+}
+
+/// Collects the protocols `guid` (simple pointer if `simple`, else absolute) into MICE or
+/// TOUCH; returns how many devices offer it, not counting the combined one.
+unsafe fn pointers(guid: *const Guid, simple: bool) -> usize {
+    let mut n: usize = 0;
+    let mut handles: usize = 0;
+    if ((*BS).locate_handle_buffer)(BY_PROTOCOL, guid, 0, &mut n, &mut handles) != 0 || handles == 0
+    {
+        return 0;
+    }
+    let ci = (*ST).con_in_handle;
+    let mut combined: usize = 0;
+    if ((*BS).handle_protocol)(ci, guid, &mut combined) != 0 {
+        combined = 0;
+    }
+    let mut devices = 0;
+    let mut list = [0usize; MICE_N];
+    let mut k = 0;
+    let mut i = 0;
+    while i < n {
+        let h = *((handles + i * 8) as *const usize);
+        let mut p: usize = 0;
+        if h != ci {
+            devices += 1;
+            if k < MICE_N && ((*BS).handle_protocol)(h, guid, &mut p) == 0 && p != 0 {
+                list[k] = p;
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    ((*BS).free_pool)(handles);
+    if combined != 0 {
+        list[0] = combined;
+        k = 1;
+    }
+    i = 0;
+    while i < k {
+        if simple {
+            MICE[i] = list[i];
+        } else {
+            TOUCH[i] = list[i];
+        }
+        i += 1;
+    }
+    if simple {
+        N_MICE = k;
+    } else {
+        N_TOUCH = k;
+    }
+    DEVICES += devices;
+    devices
+}
+
+/// Reads the pointer devices: moves the pointer (one screen pixel per count, as operating
+/// systems do without acceleration), keeps wheel steps for [`next_key`] and returns a press
+/// of the left button (or a touch) as frame column times 65536 plus row, else -1.
+unsafe fn next_click() -> i32 {
+    let mut click = false;
+    let mut moved = false;
+    let mut i = 0;
+    while i < N_MICE {
+        let p = MICE[i] as *mut SimplePointer;
+        let mut st = PointerState {
+            dx: 0,
+            dy: 0,
+            dz: 0,
+            left: 0,
+            right: 0,
+        };
+        if ((*p).get_state)(p, &mut st) == 0 {
+            if st.dx != 0 || st.dy != 0 {
+                CUR_X += st.dx as f64 / SCALE as f64;
+                CUR_Y += st.dy as f64 / SCALE as f64;
+                moved = true;
+            }
+            WHEEL += st.dz;
+            click = held(i, st.left != 0) || click;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < N_TOUCH {
+        let p = TOUCH[i] as *mut AbsolutePointer;
+        let mut st = AbsoluteState {
+            x: 0,
+            y: 0,
+            z: 0,
+            buttons: 0,
+        };
+        if ((*p).get_state)(p, &mut st) == 0 {
+            let m = (*p).mode;
+            let wx = (*m).max[0] - (*m).min[0];
+            let wy = (*m).max[1] - (*m).min[1];
+            if wx > 0 && wy > 0 && st.x >= (*m).min[0] && st.y >= (*m).min[1] {
+                // the touch area covers the whole screen
+                let sx = (st.x - (*m).min[0]) as f64 * SCR_W as f64 / wx as f64;
+                let sy = (st.y - (*m).min[1]) as f64 * SCR_H as f64 / wy as f64;
+                CUR_X = (sx - OX as f64) / SCALE as f64;
+                CUR_Y = (sy - OY as f64) / SCALE as f64;
+                moved = true;
+            }
+            click = held(8 + i, st.buttons & 1 != 0) || click;
+        }
+        i += 1;
+    }
+    let w = FRAME_W as f64;
+    let h = FRAME_H as f64;
+    CUR_X = if CUR_X < 0.0 {
+        0.0
+    } else if CUR_X > w - 1.0 {
+        w - 1.0
+    } else {
+        CUR_X
+    };
+    CUR_Y = if CUR_Y < 0.0 {
+        0.0
+    } else if CUR_Y > h - 1.0 {
+        h - 1.0
+    } else {
+        CUR_Y
+    };
+    if moved || click {
+        CUR_T = rt_tsc();
+    }
+    if !click {
+        return -1;
+    }
+    CLICKS += 1;
+    (CUR_X as i32) * 65536 + CUR_Y as i32
+}
+
+/// Notes the state of button `bit` (down or not); true when it has just gone down.
+unsafe fn held(bit: usize, down: bool) -> bool {
+    let m = 1u32 << bit as u32;
+    let was = HELD & m != 0;
+    HELD = if down {
+        HELD | m
+    } else {
+        HELD & (0xFFFF_FFFF - m)
+    };
+    down && !was
+}
+
+/// Before the lines of a frame go to the screen: if the pointer moved, appeared or hid
+/// (after [`CUR_HIDE_MS`] without movement, and while the benchmark measures), marks the
+/// parts of the lines under its old and its new place as changed, so that [`show_row`]
+/// draws them again, with the arrow over the frame.
+unsafe fn cursor_rows(bench: u32) {
+    let on = DEVICES > 0 && bench != 1 && rt_tsc() - CUR_T < CUR_HIDE_MS * TSC_MS;
+    let x = CUR_X as i32;
+    let y = CUR_Y as i32;
+    if on == CUR_ON && (!on || (x == CUR_SX && y == CUR_SY)) {
+        return;
+    }
+    if CUR_ON {
+        cursor_mark(CUR_SX, CUR_SY);
+    }
+    if on {
+        cursor_mark(x, y);
+    }
+    CUR_ON = on;
+    CUR_SX = x;
+    CUR_SY = y;
+}
+
+/// Widens the changed part of the lines under an arrow at (x, y) so that it covers it.
+unsafe fn cursor_mark(x: i32, y: i32) {
+    let x1 = if x + CUR_W > FRAME_W {
+        (FRAME_W - 1) as u32
+    } else {
+        (x + CUR_W - 1) as u32
+    };
+    let mut r = y;
+    while r < y + CUR_H && r < FRAME_H {
+        let i = r as usize;
+        if ROW_X0[i] > ROW_X1[i] {
+            ROW_X0[i] = x as u32;
+            ROW_X1[i] = x1;
+        } else {
+            if (x as u32) < ROW_X0[i] {
+                ROW_X0[i] = x as u32;
+            }
+            if x1 > ROW_X1[i] {
+                ROW_X1[i] = x1;
+            }
+        }
+        r += 1;
+    }
+}
+
 /// The next key from the firmware as a set-1 make code (plus [`KEY_EXT`] for the arrows),
-/// or -1.
+/// or -1. Steps of the mouse wheel come first, as the volume keys (+ on the keypad).
 unsafe fn next_key() -> i32 {
+    if WHEEL > 0 {
+        WHEEL -= 1;
+        return 0x4E;
+    }
+    if WHEEL < 0 {
+        WHEEL += 1;
+        return 0x4A;
+    }
     let ci = (*ST).con_in;
     let mut k = InputKey { scan: 0, ch: 0 };
     if ((*ci).read_key)(ci, &mut k) != 0 {
@@ -653,6 +991,7 @@ unsafe fn present(fb: usize, frame: u32, bench: u32) -> (f64, f64, bool) {
         }
         y += 1;
     }
+    cursor_rows(bench);
     let c4 = tsc();
     let mut waited = false;
     if bench != 1 {
@@ -701,13 +1040,25 @@ unsafe fn show_row(y: usize, x0: usize, x1: usize) {
     let n = (x1 - x0 + 1) * s;
     let mut o = 0;
     let mut x = x0;
+    // the arrow's line here, if it is drawn on this line
+    let cy = y as i32 - CUR_SY;
+    let arrow = CUR_ON && cy >= 0 && cy < CUR_H;
     while x <= x1 {
         let c = SHOWN[src + x];
-        let p = if FMT == 0 {
+        let mut p = if FMT == 0 {
             c & 0x00FF_FFFF
         } else {
             ((c & 0xFF) << 16) | (c & 0xFF00) | ((c >> 16) & 0xFF)
         };
+        let cx = x as i32 - CUR_SX;
+        if arrow && cx >= 0 && cx < CUR_W {
+            let a = (*CURSOR)[(cy * CUR_W + cx) as usize];
+            if a == b'X' {
+                p = 0;
+            } else if a == b'o' {
+                p = 0x00FF_FFFF;
+            }
+        }
         let mut k = 0;
         while k < s {
             ROWBUF[o] = p;
@@ -1728,6 +2079,7 @@ pub extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
             hda_stop();
             return finish(6);
         }
+        mouse_init();
         let co = (*ST).con_out;
         ((*co).enable_cursor)(co, false);
         vis_set_views(0x7F); // all views: today's PCs are fast enough
@@ -1766,6 +2118,15 @@ pub extern "efiapi" fn efi_main(image: usize, st: usize) -> Status {
             0
         });
         log(b" times per second.\r\n");
+        if DEVICES > 0 {
+            log(b"Mouse: ");
+            log_dec(CLICKS);
+            if CLICKS == 1 {
+                log(b" click.\r\n");
+            } else {
+                log(b" clicks.\r\n");
+            }
+        }
         log_bench();
         log(b"Bye!\r\n");
         finish(0)

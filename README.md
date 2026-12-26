@@ -344,7 +344,7 @@ Edition fragt Rust nach der Szene (`vis_bench_tick`, `vis_bench_view`) und zeich
 | **WebAssembly** | Build mit `cargo` für `wasm32-unknown-unknown` **und** über `preview/minicore.rs`. Der zweite Build stellt sicher, dass die Bibliothek weiterhin nur den Sprachkern nutzt. Dazu kommt der Mandelbrot-SIMD-Kern (`mandel.wasm`). Danach laufen in Node `tests/wasm_smoke.mjs` (Exporte, Laden, Klang, FFT, Vergleich mit dem nativen Rendern auf ±2 LSB) und `tests/vis_smoke.mjs` (Framebuffer-Renderer, mit und ohne SIMD-Kern). Zum Schluss werden die Skripte beider Seiten geprüft und die Website als Artefakt `site` gebaut. |
 | **Songs** | Erzeugt die beiden eigenen Songs neu aus `songs/*.py` und prüft, dass der Rust-Player sie abspielt |
 | **Video** | Nicht bei Pull Requests: rendert das Promo-Video mit `tools/promo/make_video.sh` (siehe unten) und stellt es als Artefakt `video` bereit |
-| **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (Full HD ohne Ton; wie auf dem Haswell mit HD Audio, Firmware-Timer von 18 Hz und belegtem MTRR; wie auf dem MSI-Laptop mit einem stummen NVIDIA-Controller vor Intels Controller mit DSP und Registern über 4 GB; 320 × 200 nur mit `Blt`; 4K-Schirm; Seitentabellen mit 1-GB-, 2-MB- und 4-KB-Seiten oder ohne; Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
+| **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (Full HD ohne Ton; wie auf dem Haswell mit HD Audio, Firmware-Timer von 18 Hz und belegtem MTRR; wie auf dem MSI-Laptop mit einem stummen NVIDIA-Controller vor Intels Controller mit DSP und Registern über 4 GB; 320 × 200 nur mit `Blt`; 4K-Schirm; Seitentabellen mit 1-GB-, 2-MB- und 4-KB-Seiten oder ohne; eine Maus und ein Touchscreen, die auf Pause klicken; Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
 | **DOS** | Baut die DOS-Edition (`dos/build.sh`), lässt sie im Linux-Testrahmen ohne Hardware durch alle Ansichten laufen (`dos/selftest_check.py`), spielt sie in DOSBox mit Sound Blaster 16 ab (`dos/dosbox_test.sh`: 8 s mit dynamischem, 30 s mit normalem CPU-Kern, mit Screenshots, dazu ein Benchmark mit 3 s pro Szene; noch nicht blockierend) und packt ZIP, Seite und Bilder als Artefakt `dos` |
 | **Pages** | Nur bei Push auf den Standard-Branch (`main` oder `master`): veröffentlicht beide Editionen mit „Neon Techno“ auf GitHub Pages (klassisch unter `/`, Framebuffer unter `/fb/`), das Promo-Video unter `/video/` und die DOS-Edition unter `/dos/`, mit der UEFI-Edition daneben |
 
@@ -434,7 +434,7 @@ neu ist die Schicht darunter:
 
 | Datei | Aufgabe |
 |---|---|
-| `uefi/uefi.rs` | Tabellen der Firmware; ein Timer-Event und die Hauptschleife fragen den HD-Audio-Strom (acht Blöcke) ab und mischen nach; Bild über das Graphics Output Protocol in 1920 × 1080 (sonst im größten passenden Modus), nur geänderte Pixel, Framebuffer auf Write-Combining über die Seitenattribute (PAT) oder ein MTRR; Tastatur der Firmware, übersetzt in die Scancodes der DOS-Edition; Song und `RTRACK.CFG` vom Stick, `RTRACK.LOG` und `BENCH.TXT` dorthin |
+| `uefi/uefi.rs` | Tabellen der Firmware; ein Timer-Event und die Hauptschleife fragen den HD-Audio-Strom (acht Blöcke) ab und mischen nach; Bild über das Graphics Output Protocol in 1920 × 1080 (sonst im größten passenden Modus), nur geänderte Pixel, Framebuffer auf Write-Combining über die Seitenattribute (PAT) oder ein MTRR; Tastatur der Firmware, übersetzt in die Scancodes der DOS-Edition; Maus und Touchscreen der Firmware mit selbst gezeichnetem Zeiger; Song und `RTRACK.CFG` vom Stick, `RTRACK.LOG` und `BENCH.TXT` dorthin |
 | `uefi/rt64.asm` | `memcpy` und Co., Ports, Gerätespeicher, Zeitstempelzähler, CPUID, Seitentabellen, PAT, MTRR, Kopieren in den Framebuffer (64 Bit, Aufrufkonvention von Microsoft) |
 | `uefi/rtrack.rs` | Crate-Wurzel, übersetzt für `x86_64-pc-windows-msvc` (PE/COFF wie UEFI, mit SSE) und mit `lld-link` zur EFI-Anwendung verbunden |
 | `uefi/harness.c` | Linux-Testprogramm, das die Firmware spielt, mit nachgebildetem HD-Audio-Controller |
@@ -453,7 +453,9 @@ Ohne Song spielt es `NEON.MOD` neben `BOOTX64.EFI`; einen anderen Song und Optio
 `RTRACK.CFG` im selben Ordner oder auf der Kommandozeile der UEFI-Shell. `/B` startet den
 Benchmark, `/G` behält den Bildschirmmodus der Firmware (ein zu großer wie 3840 × 2160 wird in
 halber Auflösung gezeichnet und vergrößert), `/L` zeichnet 320 × 200 wie unter DOS und
-vergrößert es, `/N` spielt ohne Ton, `/U` lässt den Framebuffer ungepuffert. Tasten wie in der DOS-Edition, alle Ansichten sind dabei. Secure Boot muss aus sein, das Programm ist nicht
+vergrößert es, `/N` spielt ohne Ton, `/U` lässt den Framebuffer ungepuffert. Tasten wie in der DOS-Edition, alle Ansichten sind dabei. Bietet die Firmware eine Maus (oder einen Touchscreen), bedient sie die
+Knöpfe und die Order-Liste wie im Browser, das Rad regelt die Lautstärke; welche Zeigegeräte
+die Firmware hat, steht in `RTRACK.LOG`. Secure Boot muss aus sein, das Programm ist nicht
 signiert. Die Kurzanleitung steht in `uefi/README.TXT`, den Aufbau beschreibt
 [docs/UEFI.md](docs/UEFI.md).
 

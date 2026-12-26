@@ -436,6 +436,11 @@ unsafe fn read_key() -> i32 {
     code
 }
 
+/// No mouse in DOS (see dos/play.rs).
+fn next_click() -> i32 {
+    -1
+}
+
 /// The next key pressed (set-1 make code, plus [`KEY_EXT`] after the prefix E0h), or -1.
 /// Key releases are skipped.
 unsafe fn next_key() -> i32 {
