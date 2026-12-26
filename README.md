@@ -470,8 +470,8 @@ und die meisten Ansichten laufen mit den vollen 70 Bildern pro Sekunde. Auf eine
 erreicht der Benchmark 247,1, gut das Doppelte des Haswell ([Vergleich](docs/PENTIUM.md#ein-laptop-von-2025)). Ton
 gab es dort zunächst keinen: Der Treiber kannte Intels Controller mit eingeschaltetem DSP (PCI-Klasse 0401h) noch
 nicht und versuchte nur den HDMI-Ton der Grafikkarte. Danach erreichte er den Controller, aber dessen Codec
-antwortete nicht, vermutlich weil die Firmware DMA in nicht freigegebenen Speicher sperrt; die heutige Fassung gibt
-ihre Puffer über das PCI-I/O-Protokoll der Firmware frei ([Einzelheiten](docs/UEFI.md#auf-dem-msi-laptop)).
+antwortete nicht, weil die Firmware DMA in nicht freigegebenen Speicher sperrt. Seit der Treiber seine Puffer über das
+PCI-I/O-Protokoll der Firmware freigibt, spielt auch der Laptop mit Ton ([Einzelheiten](docs/UEFI.md#auf-dem-msi-laptop)).
 
 ## Promo-Video
 

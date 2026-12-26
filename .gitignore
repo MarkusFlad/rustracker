@@ -9,3 +9,5 @@
 /www/12th_warrior.mod
 # DOS build output (dos/build.sh)
 /dos/out
+# UEFI build output (uefi/build.sh)
+/uefi/out

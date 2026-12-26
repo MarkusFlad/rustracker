@@ -479,12 +479,28 @@ abgewiesenen DMA-Zugriff des Controllers anzeigt.
 
 Der Testrahmen stellt den Laptop mit `-A` nach, mit dieser Sperre. Ohne die Freigabe liefert
 er dieselben Meldungen wie der Laptop im zweiten Lauf, mit ihr spielt er über den
-Intel-Controller. Ob der Laptop selbst damit Ton gibt, ist noch offen. Lautsprecher von Laptops
-hängen manchmal an einem eigenen Verstärker, den erst der Treiber des Herstellers einschaltet;
-die Kopfhörerbuchse ist dann der sicherere Test.
+Intel-Controller.
 
-Der Benchmark erreicht einen Gesamtwert von 247,1 (im zweiten Lauf 252,4), mehr als das
-Doppelte des Haswell in Full HD (109,5):
+Im dritten Lauf spielte der Laptop mit Ton:
+
+```
+HD Audio at 01:00.1 (10DE:22E9): DMA through PCI I/O, codecs 0001, codec 0 (10DE:00AB) no analog output;
+HD Audio at 80:1F.3 (8086:7F50, with DSP): DMA through PCI I/O, codecs 0001, codec 0 (10EC:0274), 44100 Hz, 21<02 17<02
+Volume (keys + and -): amplifier of the codec
+HD Audio, 8 blocks, a timer event polls the stream, 44100 Hz
+```
+
+Jetzt antwortet auch der Codec der NVIDIA-Karte; er hat nur digitale Ausgänge, also geht der
+Treiber weiter. Das bestätigt die Erklärung: Beide Controller scheiterten vorher an der
+DMA-Sperre, nicht an ihren Codecs. Am Intel-Controller hängt ein Realtek ALC274 (10EC:0274). Der
+Treiber schaltet zwei Ausgänge an, die Pins 21h und 17h, beide am DAC 02h, und regelt die
+Lautstärke mit dem Verstärker des Codecs. Zu hören war der Song aus den eingebauten
+Lautsprechern, und die Tasten + und − änderten die Lautstärke. Einen eigenen Verstärker, den
+erst der Treiber des Herstellers einschalten müsste, brauchen die Lautsprecher dieses Laptops
+also nicht.
+
+Der Benchmark erreicht einen Gesamtwert von 247,1 (im zweiten Lauf 252,4, im dritten 248,9),
+mehr als das Doppelte des Haswell in Full HD (109,5):
 
 | Ansicht | Haswell | Laptop | | Zeichnen Haswell | Zeichnen Laptop | Kopieren Haswell | Kopieren Laptop |
 |---|---|---|---|---|---|---|---|
