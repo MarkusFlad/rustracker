@@ -372,8 +372,10 @@ Unter DOS gibt es für HD Audio keine Treiber, das Programm bringt deshalb einen
 mit. Die Aufgabe teilt sich in zwei Teile:
 
 * **Der Controller** (`dos/hda.rs`) ist ein PCI-Gerät. Das Programm sucht ihn über den
-  PCI-Konfigurationsraum (Ports CF8h/CFCh, Klasse 0403h), schaltet Speicherzugriff und
-  Busmaster ein und findet seine Register in einem Speicherfenster unter 4 GB. Weil das
+  PCI-Konfigurationsraum (Ports CF8h/CFCh, Klasse 0403h oder bei Intel 0401h, wenn der DSP des
+  Controllers eingeschaltet ist), schaltet Speicherzugriff und Busmaster ein und findet seine
+  Register in einem Speicherfenster unter 4 GB. Hat ein Controller keinen passenden Codec,
+  versucht es den nächsten. Weil das
   Programm im Protected Mode ohne Paging läuft, liest und schreibt es sie direkt; ein
   Real-Mode-Programm bräuchte dafür Tricks. Nach einem Reset melden sich die Codecs in
   `STATESTS`. Befehle an einen Codec gehen über zwei Ringpuffer im Speicher: Der Controller

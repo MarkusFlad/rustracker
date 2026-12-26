@@ -410,6 +410,23 @@ unsafe fn hda_memory(bytes: u32) -> u32 {
     alloc_low(bytes as usize)
 }
 
+/// Pointer for the HD Audio registers at physical address `hi`:`lo` (dos/hda.rs). The
+/// firmware maps everything one to one, also above 4 GB, where laptops since about 2020 put
+/// the registers of the chipset's devices. Above 4 GB the page tables are checked first
+/// (with four levels): 0 if they do not map the address.
+fn hda_registers(lo: u32, hi: u32) -> usize {
+    let a = ((hi as u64) << 32) + lo as u64;
+    unsafe {
+        if hi != 0
+            && rt_read_cr4() & (1 << 12) == 0
+            && !pt_mapped(rt_read_cr3() & PT_ADDR, a, a + 0x4000)
+        {
+            return 0;
+        }
+    }
+    a as usize
+}
+
 /// Keeps the timer event out while the main loop changes what it uses.
 unsafe fn irq_disable() {
     OLD_TPL = ((*BS).raise_tpl)(TPL_CALLBACK);

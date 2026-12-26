@@ -60,6 +60,7 @@ Damit es nicht zwei Kopien gibt, die auseinanderlaufen, steht der gemeinsame Tei
 | `irq_disable`, `irq_enable` | `cli`, `sti` | Prioritätsstufe der Firmware anheben und zurücksetzen |
 | `udelay` | Lesen von Port 80h | Zeitstempelzähler |
 | `hda_memory` | statisches Feld im Programm | Seiten unterhalb von 4 GB von der Firmware |
+| `hda_registers` | Register unter 4 GB, darüber keine | jede Adresse, die die Seitentabellen abbilden |
 
 Dazu kommen die Größe der Bilder (`FRAME_W`, `FRAME_H`, unter DOS 320 × 200) und die Größe der
 Schrift (`FRAME_CSS`), die die UEFI-Schicht nach dem Bildschirmmodus setzt. Die Trennung ist
@@ -138,7 +139,12 @@ Firmware rettet ihn im Interrupt.
 
 Speicher, den der HD-Audio-Controller liest (Befehlsringe, Beschreibungsliste, Puffer), holt
 das Programm mit `AllocatePages` unterhalb von 4 GB, weil der Treiber 32-Bit-Adressen in die
-Register schreibt. Für kurze Wartezeiten nimmt der Treiber unter UEFI den
+Register schreibt. Die Register selbst dürfen unter UEFI oberhalb von 4 GB liegen, wo neuere
+Laptops die Geräte ihres Chipsatzes einblenden: `hda_registers` sieht dann in den
+Seitentabellen nach, ob die Firmware die Adresse abbildet, und gibt sie sonst nicht heraus.
+Gesucht wird der Controller wie unter DOS über den PCI-Konfigurationsraum, Gerät für Gerät, bis
+einer einen Codec mit analogem Ausgang hat; wie er sich erkennen lässt, steht unter
+[Auf dem MSI-Laptop](#auf-dem-msi-laptop). Für kurze Wartezeiten nimmt der Treiber unter UEFI den
 Zeitstempelzähler statt Port 80h: In virtuellen Maschinen ist ein Portzugriff viel schneller als
 die Mikrosekunde auf echter Hardware, und der Start des Stroms sähe dann zu früh nach, ob er
 sich bewegt. Aus demselben Grund wartet `hda_start` inzwischen bis zu 100 ms statt 20 ms: Ein
@@ -216,6 +222,59 @@ Kopierfunktion `Blt` der Firmware auf den Schirm bringen.
 Am Ende stellt das Programm den alten Modus wieder her, löscht die Textkonsole und gibt dort
 seine Meldungen aus.
 
+## Wo der Framebuffer liegt
+
+Unter DOS liegt das Bild an einer festen Adresse: A0000h ist seit dem IBM-PC das Fenster der VGA,
+und jede Grafikkarte bedient es. Unter UEFI gibt es keine feste Adresse. Beim Start verteilt die
+Firmware Adressbereiche an alle PCI-Geräte (ihre BARs), und erst das Graphics Output Protocol
+sagt, wo im Speicherfenster der Grafik das Bild liegt und wie es aufgebaut ist: `FrameBufferBase`,
+Größe, Pixel pro Zeile, Pixelformat. Ein Programm, das eine Adresse fest einbaut, schreibt auf
+einem anderen PC in die Register eines fremden Geräts oder in Arbeitsspeicher. Schon auf
+demselben PC kann sich die Adresse verschieben, nach einem BIOS-Update, mit einer anderen
+Aperture-Größe im Setup oder mit einer eingesteckten Grafikkarte.
+
+Auf dem Haswell meldete GOP `E0000000`, in 640 × 480 wie in Full HD. Dahinter steckt die
+integrierte Grafik (HD 4600, Gerät 00:02.0), die keinen eigenen Videospeicher hat. Drei Dinge
+spielen zusammen:
+
+![Vom Prozessor auf den Schirm: Aperture, GTT und abgezweigter Arbeitsspeicher](img/uefi-gtt.svg)
+
+- **Abgezweigter Arbeitsspeicher.** Das BIOS nimmt oben vom Arbeitsspeicher unter 4 GB ein
+  Stück für die Grafik weg, das DSM (Data Stolen Memory, im Setup meist „DVMT Pre-Allocated“),
+  und direkt darunter das GSM für die GTT, meist 2 MB. Für das Betriebssystem ist beides
+  reserviert, und der Prozessor kommt dort nicht direkt hinein: Der Chipsatz sperrt solche
+  Zugriffe.
+- **Die GTT (Graphics Translation Table).** Sie ist eine Seitentabelle der Grafik mit einer
+  einzigen Ebene: 2 MB aus Einträgen zu 4 Byte, also 524 288 Einträge für Seiten von 4 KB und
+  2 GB Adressraum der Grafik. Eintrag *n* sagt, auf welche physische Seite die Grafikadresse
+  *n* · 4096 zeigt. Beim Haswell hat ein Eintrag 32 Bit: Bit 0 heißt gültig, die Bits 1 bis 3
+  und 11 regeln, wie die Grafik die Seite im Cache hält, und die Bits 12 bis 31 und 4 bis 10
+  enthalten die Bits 12 bis 31 und 32 bis 38 der physischen Adresse.
+- **Zwei Fenster für den Prozessor.** Die Grafik meldet zwei Speicherbereiche als BARs. BAR2,
+  die Aperture (GMADR, meist 256 MB), ist ein Fenster in den Adressraum der Grafik: Ein Zugriff
+  auf `E0000000 + x` wird über GTT-Eintrag `x ÷ 4096` auf die passende Seite im DSM
+  umgelenkt. BAR0 (GTTMMADR, 4 MB) enthält in der unteren Hälfte die Register der Grafik und in
+  der oberen ein Fenster auf die GTT selbst; nur darüber lassen sich ihre Einträge schreiben.
+
+Beim Setzen eines Modus legt der GOP-Treiber das Bild ins DSM, trägt dessen Seiten ab
+Grafikadresse 0 in die GTT ein und stellt die Anzeige-Ebene auf diese Grafikadresse, die
+Zeilenlänge und das Pixelformat. Die Anzeige-Einheit liest das Bild dann bei jedem Bildaufbau
+über dieselbe GTT. Ein Full-HD-Bild belegt 1920 × 1080 × 4 = 8 294 400 Bytes, also 2025 Seiten
+und 2025 Einträge. Weil es bei Grafikadresse 0 beginnt, ist `FrameBufferBase` in jedem Modus der
+Anfang der Aperture.
+
+Das erklärt auch, warum Write-Combining so viel bringt. Jeder Schreibzugriff des Programms geht
+durch die Aperture, wird dort übersetzt und landet im DSM. Ungepuffert geht jeder
+8-Byte-Zugriff einzeln diesen Weg, das ergab rund 180 MB/s; mit Write-Combining kommen Bursts von
+64 Byte an, 1,7 GB/s. Was in der Aperture hinter dem Bild liegt, hängt davon ab, worauf die
+übrigen GTT-Einträge zeigen. Linux lässt unbenutzte Einträge auf eine einzige Platzhalterseite
+zeigen; was die Firmware mit ihnen macht, ist nicht festgelegt.
+
+Unter Linux lässt sich das nachprüfen: `lspci -v -s 00:02.0` sollte die beiden Speicherbereiche
+zeigen, einen von 4 MB (BAR0) und die Aperture bei `e0000000`, als „prefetchable“ markiert und
+damit für Write-Combining geeignet. Wo DSM und GSM liegen, steht in den Registern BDSM und BGSM
+der Host-Bridge (Gerät 00:00.0, Offset B0h und B4h).
+
 ## Tastatur und Dateien
 
 Die Tastatur liest das Programm über die Textkonsole der Firmware (`ReadKeyStroke`). Sie
@@ -248,13 +307,17 @@ ob der ganze Framebuffer Write-Combining hat, nichts außerhalb seiner 2-MB-Seit
 Adresse noch auf sich selbst abgebildet ist; am Ende, ob alles wieder so ist wie vorher. Mit
 `-u` deckt wie auf dem Haswell ein MTRR den Framebuffer schon ab. Tasten kommen nach Fahrplan. Mit `-a` gibt es zusätzlich
 einen HD-Audio-Controller mit Konfigurationsraum, Registern, Befehlsringen und einem kleinen
-Codec (DAC 2 an Line-Out 3, wie QEMUs `hda-output`). Sein Ausgabestrom „spielt“ den Puffer in
+Codec (DAC 2 an Line-Out 3, wie QEMUs `hda-output`). Mit `-A` steht derselbe Controller da wie
+auf dem MSI-Laptop: als Intel 7F50 auf 80:1F.3 mit Klasse 0401h und Registern oberhalb von 4 GB,
+und davor auf 01:00.1 ein NVIDIA-Controller, dessen Codec nicht antwortet. Sein Ausgabestrom „spielt“ den Puffer in
 Echtzeit ab, schreibt ihn auf Wunsch als WAV und zählt Blöcke, die zweimal unverändert
 drankommen, also nicht rechtzeitig nachgemischt wurden. Der Testrahmen prüft das Bild
 (Größe laut Meldungen, schwarzer Rand, gleichmäßig vergrößerte Pixel, nicht einfarbig), die MTRR
 und den Ton (DAC auf Strom 1,
-Line-Out an, gleiche Formate, genug Klang, kein Block doppelt). Was er abspielt, korreliert mit
-dem nativen Gleitkomma-Rendern des Songs zu 0,9995.
+Line-Out an, gleiche Formate, genug Klang, kein Block doppelt), bei `-A` außerdem, dass der
+NVIDIA-Controller zuerst versucht und der Intel-Controller genommen wurde und dass dessen Link
+ohne dynamisches Clock-Gating aus dem Reset kam. Was er abspielt, korreliert mit dem nativen
+Gleitkomma-Rendern des Songs zu 0,9995.
 
 **QEMU mit OVMF (`uefi/qemu_test.sh`, nur in der CI).** Die CI startet `BOOTX64.EFI` von einem
 virtuellen FAT-Laufwerk in QEMU mit der UEFI-Firmware OVMF, einer Standard-VGA und einem
@@ -336,6 +399,80 @@ Spektren, See und Demoszene mit den vollen 70 Bildern pro Sekunde, Würfel und V
 Mandelbrot-Zoom, 12,0 ms für die Voxel, 10,8 ms für den Würfel; Vergleich und Kopie zusammen
 kosten höchstens 6,5 ms.
 
+## Auf dem MSI-Laptop
+
+Der zweite echte PC war ein Laptop von 2025, ein MSI Vector 17 HX AI A2XW: Core Ultra 9 275HX
+(Arrow Lake, 8 Performance- und 16 Effizienzkerne, bis 5,4 GHz), Chipsatz HM870, dazu eine
+GeForce RTX 5080 Laptop GPU. Das Programm startete vom Stick, zeigte das Bild in Full HD (Modus 7
+von 9; das Panel selbst hat 2560 × 1600) und lief flüssig, aber ohne Ton:
+
+```
+HD Audio at 01:00.1 (10DE:22E9): codecs 0001, codec 0 (0000:0000) does not answer;
+Playing without sound.
+Screen 1920 x 1080 (mode 7 of 9), picture 1920 x 1080 enlarged 1 times, framebuffer at 0000000070800000
+Framebuffer write-combining (page attributes, 8 MB)
+Stopped after 6587 blocks (timer event), timer event 491 times per second.
+```
+
+Unter Linux zeigt `lspci` auf diesem Laptop zwei Audio-Geräte:
+
+```
+01:00.1 Audio device [0403]: NVIDIA Corporation GB203 High Definition Audio Controller [10de:22e9] (rev a1)
+80:1f.3 Multimedia audio controller [0401]: Intel Corporation 800 Series ACE (Audio Context Engine) [8086:7f50] (rev 10)
+```
+
+Das erste ist der Ton der Grafikkarte für HDMI und DisplayPort, mit Ausgängen, die ohnehin nur
+digital sind; sein Codec antwortete nicht. Das zweite ist der Controller des Chipsatzes mit dem
+Realtek-Codec an Lautsprechern und Kopfhörerbuchse. Den hatte der Treiber gar nicht versucht,
+denn er suchte nur nach der PCI-Klasse 0403h („Audio device“). Seit Skylake hat Intels Controller
+einen DSP für Mikrofone und Ähnliches; schaltet die Firmware ihn ein, meldet sich der Controller
+als 0401h („Multimedia audio controller“). Seine HD-Audio-Register arbeiten trotzdem wie bisher,
+und so behandelt ihn auch der gewöhnliche HD-Audio-Treiber von Linux.
+
+Der Treiber nimmt deshalb jetzt auch Intel-Controller der Klasse 0401h und schreibt in die
+Meldung, wenn einer einen DSP hat (`HD Audio at 80:1F.3 (8086:7F50, with DSP): …`). Für solche
+Controller kommen drei Dinge dazu:
+
+- **Eine Prüfung der Versionsnummer.** Ein HD-Audio-Controller meldet in seinen ersten Registern
+  die Version 1.0 (`VMAJ`, `VMIN`). Andere DSPs von Intel mit derselben Klasse sprechen kein HD
+  Audio; bei ihnen hört der Treiber auf, bevor er etwas schreibt.
+- **Register oberhalb von 4 GB.** Bei Laptops dieser Jahre liegen die Register des Chipsatzes
+  oft dort. Unter UEFI ist das jetzt erlaubt, wenn die Seitentabellen der Firmware die Adresse
+  abbilden; unter DOS ohne Paging bleibt es unerreichbar.
+- **Kein dynamisches Clock-Gating beim Reset.** Wie Linux schaltet der Treiber vor dem Reset des
+  Links Bit 6 des Registers CGCTL im Konfigurationsraum aus (MISCBDCGE) und danach wieder ein.
+  Linux macht das für alle Controller ab Skylake, damit sich die Codecs nach dem Reset melden.
+
+Der Testrahmen stellt den Laptop mit `-A` nach. Mit dem alten Treiber liefert er genau die
+Meldung von oben und spielt ohne Ton, mit dem neuen spielt er über den Intel-Controller. Ob der
+Laptop selbst damit Ton gibt, ist noch offen. Lautsprecher von Laptops hängen manchmal an einem
+eigenen Verstärker, den erst der Treiber des Herstellers einschaltet; die Kopfhörerbuchse ist
+dann der sicherere Test.
+
+Der Benchmark erreicht einen Gesamtwert von 247,1, mehr als das Doppelte des Haswell in Full HD
+(109,5):
+
+| Ansicht | Haswell | Laptop | | Zeichnen Haswell | Zeichnen Laptop | Kopieren Haswell | Kopieren Laptop |
+|---|---|---|---|---|---|---|---|
+| Oszilloskop | 260,9 | 609,9 | ×2,3 | 1,4 ms | 0,6 ms | 0,4 ms | 0,1 ms |
+| Spektrum 2D | 168,1 | 439,3 | ×2,6 | 3,5 ms | 1,3 ms | 0,4 ms | 0,1 ms |
+| Spektrum 3D | 178,0 | 418,7 | ×2,4 | 2,2 ms | 1,0 ms | 1,6 ms | 0,6 ms |
+| Mandelbrot | 34,3 | 72,0 | ×2,1 | 22,7 ms | 11,5 ms | 4,9 ms | 1,8 ms |
+| Würfel | 64,7 | 141,1 | ×2,2 | 10,8 ms | 5,4 ms | 2,8 ms | 1,1 ms |
+| Voxel | 61,1 | 124,4 | ×2,0 | 12,0 ms | 6,2 ms | 2,6 ms | 1,1 ms |
+| See | 81,0 | 172,3 | ×2,1 | 7,6 ms | 3,9 ms | 3,1 ms | 1,2 ms |
+| Demoszene | 242,2 | 569,9 | ×2,4 | 1,1 ms | 0,5 ms | 1,2 ms | 0,4 ms |
+
+Der Renderer braucht auf dem Laptop etwa halb so lange. Das Kopieren in den Framebuffer, auch hier
+mit Write-Combining über die Seitenattribute, ist schneller als das: Ein vollständig geändertes
+Bild (8 MB) kostet 1,8 statt 4,9 ms, rund 4,6 GB/s statt 1,7 GB/s. Beim normalen Abspielen
+laufen alle Ansichten mit den vollen 70 Bildern pro Sekunde, außer dem Mandelbrot-Zoom mit 66.
+Die Zeile `CPU 3072 MHz` ist wie beim Haswell der Takt des Zeitstempelzählers, nicht der des
+Kerns; wie schnell der Kern unter der Firmware wirklich lief, sagt der Benchmark nicht. Das
+Timer-Event kam 491-mal pro Sekunde, fast so oft wie erbeten (alle 2 ms), beim Haswell
+18-mal. Der Vergleich mit dem Pentium 133 und dem Haswell steht in
+[PENTIUM.md](PENTIUM.md#ein-laptop-von-2025).
+
 ## Grenzen
 
 * Write-Combining verändert Seitentabellen und PAT der Firmware (oder ein MTRR). Das Programm
@@ -345,6 +482,10 @@ kosten höchstens 6,5 ms.
 * Secure Boot muss ausgeschaltet sein; das Programm ist nicht signiert.
 * Stürzt das Programm ab, zeigt die Firmware ihre eigene Meldung und bleibt stehen. Anders als
   unter DOS hält dann niemand den HD-Audio-Strom an, und er wiederholt seinen Puffer.
-* Register des HD-Audio-Controllers oberhalb von 4 GB übergeht der Treiber (wie unter DOS); dann
-  spielt das Programm ohne Ton.
+* Register des HD-Audio-Controllers oberhalb von 4 GB nimmt der Treiber nur, wenn die
+  Seitentabellen der Firmware sie abbilden (unter DOS gar nicht); sonst spielt das Programm ohne
+  Ton.
+* Ton nur über HD-Audio-Codecs. Bei Intel-Controllern mit DSP bleiben Mikrofone und
+  SoundWire-Codecs außen vor, ebenso Lautsprecher, deren Verstärker ein eigener Treiber
+  einschalten müsste.
 * Nur x86-64. Die seltenen PCs mit 32-Bit-UEFI (manche Tablets) starten `BOOTX64.EFI` nicht.

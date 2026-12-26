@@ -95,7 +95,8 @@ cargo run --release --bin fbshot -- www/drozerix_-_neon_techno.mod /tmp/frames 1
 - [docs/PENTIUM.md](docs/PENTIUM.md): wie wir die DOS-Edition auf einem echten Pentium 133
   gemessen und etwa doppelt so schnell gemacht haben.
 - [docs/UEFI.md](docs/UEFI.md): wie dasselbe Programm ohne DOS von der UEFI-Firmware startet
-  (Timer-Event, GOP, Tastatur, Dateien) und wie wir es ohne echten PC testen.
+  (Timer-Event, GOP, Framebuffer mit Aperture und GTT, Write-Combining, Tastatur, Dateien) und wie
+  wir es ohne echten PC testen.
 
 Jede öffentliche Funktion ist mit Zweck, Argumenten und Rückgabewert dokumentiert (die CI
 bricht ab, wenn etwas fehlt). Als HTML ansehen:
@@ -343,7 +344,7 @@ Edition fragt Rust nach der Szene (`vis_bench_tick`, `vis_bench_view`) und zeich
 | **WebAssembly** | Build mit `cargo` für `wasm32-unknown-unknown` **und** über `preview/minicore.rs`. Der zweite Build stellt sicher, dass die Bibliothek weiterhin nur den Sprachkern nutzt. Dazu kommt der Mandelbrot-SIMD-Kern (`mandel.wasm`). Danach laufen in Node `tests/wasm_smoke.mjs` (Exporte, Laden, Klang, FFT, Vergleich mit dem nativen Rendern auf ±2 LSB) und `tests/vis_smoke.mjs` (Framebuffer-Renderer, mit und ohne SIMD-Kern). Zum Schluss werden die Skripte beider Seiten geprüft und die Website als Artefakt `site` gebaut. |
 | **Songs** | Erzeugt die beiden eigenen Songs neu aus `songs/*.py` und prüft, dass der Rust-Player sie abspielt |
 | **Video** | Nicht bei Pull Requests: rendert das Promo-Video mit `tools/promo/make_video.sh` (siehe unten) und stellt es als Artefakt `video` bereit |
-| **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (Full HD ohne Ton; wie auf dem Haswell mit HD Audio, Firmware-Timer von 18 Hz und belegtem MTRR; 320 × 200 nur mit `Blt`; 4K-Schirm; Seitentabellen mit 1-GB-, 2-MB- und 4-KB-Seiten oder ohne; Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
+| **UEFI** | Baut die UEFI-Edition (`uefi/build.sh harness`), lässt sie im Linux-Testrahmen laufen, der die Firmware spielt (Full HD ohne Ton; wie auf dem Haswell mit HD Audio, Firmware-Timer von 18 Hz und belegtem MTRR; wie auf dem MSI-Laptop mit einem stummen NVIDIA-Controller vor Intels Controller mit DSP und Registern über 4 GB; 320 × 200 nur mit `Blt`; 4K-Schirm; Seitentabellen mit 1-GB-, 2-MB- und 4-KB-Seiten oder ohne; Benchmark), startet sie in QEMU mit OVMF und HD Audio (`uefi/qemu_test.sh`, noch nicht blockierend) und packt ZIP und Bilder als Artefakt `uefi` |
 | **DOS** | Baut die DOS-Edition (`dos/build.sh`), lässt sie im Linux-Testrahmen ohne Hardware durch alle Ansichten laufen (`dos/selftest_check.py`), spielt sie in DOSBox mit Sound Blaster 16 ab (`dos/dosbox_test.sh`: 8 s mit dynamischem, 30 s mit normalem CPU-Kern, mit Screenshots, dazu ein Benchmark mit 3 s pro Szene; noch nicht blockierend) und packt ZIP, Seite und Bilder als Artefakt `dos` |
 | **Pages** | Nur bei Push auf den Standard-Branch (`main` oder `master`): veröffentlicht beide Editionen mit „Neon Techno“ auf GitHub Pages (klassisch unter `/`, Framebuffer unter `/fb/`), das Promo-Video unter `/video/` und die DOS-Edition unter `/dos/`, mit der UEFI-Edition daneben |
 
@@ -465,7 +466,11 @@ Full-HD-Fassung lief dort auf Anhieb mit Ton (Gesamtwert 37,8); ihr Write-Combin
 weil die Firmware den Framebuffer schon mit einem eigenen MTRR abdeckt, und so kostete das Kopieren bis zu 46 ms pro
 Bild ([Einzelheiten](docs/UEFI.md#auf-dem-haswell)). Seitdem stellt das Programm Write-Combining zuerst über die
 Seitenattribute ein: Dann kopiert der Haswell ein Full-HD-Bild in 4,9 statt 45,8 ms, der Gesamtwert steigt auf 109,5,
-und die meisten Ansichten laufen mit den vollen 70 Bildern pro Sekunde.
+und die meisten Ansichten laufen mit den vollen 70 Bildern pro Sekunde. Auf einem Laptop von 2025 (MSI Vector 17 HX AI, Core Ultra 9 275HX)
+erreicht der Benchmark 247,1, gut das Doppelte des Haswell ([Vergleich](docs/PENTIUM.md#ein-laptop-von-2025)). Ton
+gab es dort zunächst keinen: Der Treiber kannte Intels Controller mit eingeschaltetem DSP (PCI-Klasse 0401h) noch
+nicht und versuchte nur den HDMI-Ton der Grafikkarte; die heutige Fassung nimmt auch ihn
+([Einzelheiten](docs/UEFI.md#auf-dem-msi-laptop)).
 
 ## Promo-Video
 

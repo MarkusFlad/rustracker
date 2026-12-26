@@ -25,6 +25,9 @@
  *     -P KIND     page tables around the framebuffer: 1g (one 1 GB page, default), 2m, 4k,
  *                 bad (missing: the program must fall back to an MTRR)
  *     -a          HD Audio controller;  -w FILE: write what it plays as WAV
+ *     -A          the same controller as on the MSI laptop: Intel 7F50 at 80:1F.3 with
+ *                 class 0401 (DSP on) and its registers above 4 GB, after an NVIDIA HDMI
+ *                 controller at 01:00.1 whose codec does not answer
  *     -o FILE     the last picture as PPM
  *
  * Exit code: the program's status, or 100 + n if a check fails.
@@ -88,12 +91,20 @@ static void *low_alloc(size_t n) {
 /* ------------------------------------------------------------------ fake HD Audio */
 
 #define CAD 2             /* codec address, as on the Haswell board */
-#define HDA_DEV 0x1B      /* 00:1B.0, Intel 8C20 */
 #define SD0 0x100         /* output stream descriptor 0 (four input streams before it) */
 static int hda_on;
 static uint8_t cfg[256];
 static uint8_t *bar;      /* 16 KB of registers */
 static uint32_t cf8;
+/* -a: Intel 8C20 at 00:1B.0, as on the Haswell board. -A: like the MSI laptop, Intel 7F50
+ * at 80:1F.3 with class 0401 (DSP on) and its registers above 4 GB, after NVIDIA's HDMI
+ * audio at 01:00.1, whose codec does not answer (plain memory as its registers) */
+static uint32_t hda_bus, hda_dev = 0x1B, hda_fn;
+static int laptop;
+static uint8_t cfg_gpu[256], cfg_nv[256], cfg_lpc[256];
+static uint8_t *nv_regs;
+static uint64_t pt_extra;  /* -A: the registers' address, mapped by the page tables too */
+static int cg_in_reset;    /* -A: link leaves its reset with dynamic clock gating on (CGCTL bit 6) */
 static uint32_t corb_rp, rirb_wp;
 static int running;
 static double run_t0;
@@ -227,6 +238,7 @@ static void mmio_write(uint32_t off, int size, uint32_t v) {
     if (off == 0x58) { if (v & 0x8000) { rirb_wp = 0; wr16(0x58, 0); } return; } /* RIRBWP */
     if (off == 0x4E || off == 0x5E) { bar[off] = 0x40 | (v & 3); return; }     /* sizes */
     memcpy(bar + off, &v, size);
+    if (off == 0x08 && (v & 1) && laptop && (cfg[0x48] & 0x40)) cg_in_reset++; /* leaving reset */
     if (off == 0x08) { /* GCTL: CRST */
         if (v & 1) wr16(0x0E, 1 << CAD);
         else { wr16(0x0E, 0); corb_rp = rirb_wp = 0; bar[0x4C] = bar[0x5C] = 0; }
@@ -257,19 +269,52 @@ static int in_bar(const void *p) {
     return hda_on && (const uint8_t *)p >= bar && (const uint8_t *)p < bar + 0x4000;
 }
 
-static void hda_setup(void) {
-    bar = low_alloc(0x4000);
+static void put32(uint8_t *c, int off, uint32_t v) { memcpy(c + off, &v, 4); }
+static void hda_setup(int like_laptop) {
+    laptop = like_laptop;
+    /* the laptop's registers above 4 GB: any heap address of this process */
+    bar = laptop ? aligned_alloc(0x4000, 0x4000) : low_alloc(0x4000);
+    memset(bar, 0, 0x4000);
+    bar[3] = 1;                            /* VMAJ 1, VMIN 0: HD Audio 1.0 */
     memset(cfg, 0, sizeof cfg);
-    uint32_t id = 0x8C208086, cls = 0x04030005, b = (uint32_t)(uintptr_t)bar | 4;
-    memcpy(cfg, &id, 4);
+    uint64_t b = (uint64_t)(uintptr_t)bar | 4; /* 64-bit memory window */
+    put32(cfg, 0, laptop ? 0x7F508086 : 0x8C208086);
     cfg[6] = 0x10;                         /* status: capability list */
-    memcpy(cfg + 8, &cls, 4);
-    memcpy(cfg + 0x10, &b, 4);
+    put32(cfg, 8, laptop ? 0x04010010 : 0x04030005);
+    put32(cfg, 0x10, (uint32_t)b);
+    put32(cfg, 0x14, (uint32_t)(b >> 32));
     cfg[0x34] = 0x50;
     cfg[0x50] = 1;                         /* power management, D0 */
     cfg[0x54] = 0;
     cfg[0x78] = 0x00; cfg[0x79] = 0x08;    /* DEVC: no snoop set, as some firmware leaves it */
+    if (laptop) {
+        if ((uint64_t)(uintptr_t)bar < 0x100000000ULL) { fprintf(stderr, "registers below 4 GB\n"); exit(99); }
+        hda_bus = 0x80, hda_dev = 0x1F, hda_fn = 3;
+        cfg[0x48] = 0x40;                  /* CGCTL: dynamic clock gating on (MISCBDCGE) */
+        pt_extra = (uint64_t)(uintptr_t)bar;
+        put32(cfg_lpc, 0, 0x7F0C8086);     /* 80:1F.0 eSPI bridge, multi-function */
+        put32(cfg_lpc, 8, 0x06010000);
+        cfg_lpc[0x0E] = 0x80;
+        put32(cfg_gpu, 0, 0x2C5810DE);     /* 01:00.0 the GPU, multi-function */
+        put32(cfg_gpu, 8, 0x03000000);
+        cfg_gpu[0x0E] = 0x80;
+        nv_regs = low_alloc(0x4000);       /* 01:00.1: GCAP and one codec, but no answer */
+        nv_regs[0] = 0x01; nv_regs[1] = 0x44; nv_regs[3] = 1; nv_regs[0x0E] = 1;
+        put32(cfg_nv, 0, 0x22E910DE);
+        put32(cfg_nv, 8, 0x04030000);
+        put32(cfg_nv, 0x10, (uint32_t)(uintptr_t)nv_regs);
+    }
     hda_on = 1;
+}
+/* configuration space of bus:dev.fn, or NULL */
+static uint8_t *pci_cfg(uint32_t bus, uint32_t dev, uint32_t fn) {
+    if (!hda_on) return NULL;
+    if (bus == hda_bus && dev == hda_dev && fn == hda_fn) return cfg;
+    if (!laptop) return NULL;
+    if (bus == 0x80 && dev == 0x1F && fn == 0) return cfg_lpc;
+    if (bus == 1 && dev == 0 && fn == 0) return cfg_gpu;
+    if (bus == 1 && dev == 0 && fn == 1) return cfg_nv;
+    return NULL;
 }
 
 /* ------------------------------------------------------------------ the program's runtime */
@@ -278,17 +323,18 @@ uint32_t inb(uint32_t port) { (void)port; return port == 0x80 ? 0 : 0xFF; }
 void outb(uint32_t port, uint32_t v) { (void)port; (void)v; }
 uint32_t inl(uint32_t port) {
     if (port != 0xCFC) return 0xFFFFFFFF;
-    uint32_t bus = (cf8 >> 16) & 0xFF, dev = (cf8 >> 11) & 31, fn = (cf8 >> 8) & 7, reg = cf8 & 0xFC;
-    if (!hda_on || bus != 0 || dev != HDA_DEV || fn != 0) return 0xFFFFFFFF;
+    uint8_t *c = pci_cfg((cf8 >> 16) & 0xFF, (cf8 >> 11) & 31, (cf8 >> 8) & 7);
+    if (!c) return 0xFFFFFFFF;
     uint32_t v;
-    memcpy(&v, cfg + reg, 4);
+    memcpy(&v, c + (cf8 & 0xFC), 4);
     return v;
 }
 void outl(uint32_t port, uint32_t v) {
     if (port == 0xCF8) { cf8 = v; return; }
-    if (port != 0xCFC || !hda_on) return;
-    uint32_t dev = (cf8 >> 11) & 31, reg = cf8 & 0xFC;
-    if (dev != HDA_DEV || reg < 4 || (reg >= 8 && reg < 0x18)) return; /* id, class, BAR stay */
+    if (port != 0xCFC) return;
+    uint8_t *c = pci_cfg((cf8 >> 16) & 0xFF, (cf8 >> 11) & 31, (cf8 >> 8) & 7);
+    uint32_t reg = cf8 & 0xFC;
+    if (c != cfg || reg < 4 || (reg >= 8 && reg < 0x18)) return; /* id, class, BAR stay */
     memcpy(cfg + reg, &v, 4);
 }
 uint32_t peek8(const uint8_t *a) { return in_bar(a) ? mmio_read(a - bar, 1) : *(volatile uint8_t *)a; }
@@ -367,6 +413,16 @@ static void pt_build(uint64_t fb, uint64_t bytes) {
                     for (int j = 0; j < 512; j++) pt[j] = (c + j * 4096ULL) | 3;
                     pd[(c >> 21) & 511] = (uint64_t)(uintptr_t)pt | 3;
                 }
+        }
+        if (pt_extra) { /* the gigabyte with the registers, uncached (PCD, PWT), unless mapped */
+            uint64_t *pdpt, e = pml4[(pt_extra >> 39) & 511];
+            if (e & 1) pdpt = (uint64_t *)(uintptr_t)(e & PT_ADDR);
+            else {
+                pdpt = pt_page();
+                pml4[(pt_extra >> 39) & 511] = (uint64_t)(uintptr_t)pdpt | 3;
+            }
+            if (!(pdpt[(pt_extra >> 30) & 511] & 1))
+                pdpt[(pt_extra >> 30) & 511] = (pt_extra & ~((1ULL << 30) - 1)) | 0x9B;
         }
     }
     for (int i = 0; i < n_tables; i++) memcpy(copies[i], tables[i], 4096);
@@ -764,6 +820,14 @@ static void report(STATUS status) {
         if (loud_frames < frames_out / 4) fail("the stream is mostly silent");
         if (stale) fail("blocks were played twice without being refilled");
         if (running) fail("the stream still runs");
+        if (laptop) {
+            const char *nv = strstr(console, "HD Audio at 01:00.1 (10DE:22E9): codecs 0001, codec 0 (0000:0000) does not answer");
+            const char *in = strstr(console, "HD Audio at 80:1F.3 (8086:7F50, with DSP): codecs 0004");
+            if (!nv) fail("the NVIDIA controller was not tried first");
+            if (!in || (nv && in < nv)) fail("the Intel controller with DSP was not used");
+            if (cg_in_reset) fail("the link left its reset with dynamic clock gating on");
+            if (!(cfg[0x48] & 0x40)) fail("dynamic clock gating not switched on again");
+        }
     } else printf("\n");
     printf("[harness] %d MTRR writes, %d PAT writes, %d TLB flushes, framebuffer %s write-combining\n", mtrr_writes, pat_writes, pt_flushes, wc_full ? "was" : "never");
     if (strstr(console, "write-combining (page attributes") && !wc_full) fail("the framebuffer never became write-combining");
@@ -802,7 +866,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "-s")) pad = atoi(v), i++;
         else if (!strcmp(a, "-t")) timer_us = atol(v), i++;
         else if (!strcmp(a, "-o")) ppm = v, i++;
-        else if (!strcmp(a, "-a")) hda_setup();
+        else if (!strcmp(a, "-a")) hda_setup(0);
+        else if (!strcmp(a, "-A")) hda_setup(1);
         else if (!strcmp(a, "-u")) uc_over_fb = 1;
         else if (!strcmp(a, "-P")) {
             pt_kind = !strcmp(v, "1g") ? 1 : !strcmp(v, "2m") ? 2 : !strcmp(v, "4k") ? 3 : 0;

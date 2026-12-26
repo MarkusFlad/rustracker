@@ -6,7 +6,8 @@ Dieses Dokument erzählt, wie die DOS-Edition des Rustrackers auf einem echten P
 lief, dann gemessen und dann Schritt für Schritt schneller wurde. Es beschreibt jede Runde mit
 Messung, Vermutung, Änderung und Ergebnis und hält fest, was wir dabei über den Pentium, über
 Messwerkzeuge und über das Optimieren gelernt haben. Auch die Irrtümer gehören dazu. Am Ende
-steht ein Vergleich mit einem 17 Jahre jüngeren PC, einem Haswell von 2013.
+steht ein Vergleich mit einem 17 Jahre jüngeren PC, einem Haswell von 2013, und mit einem Laptop
+von 2025.
 
 Wie die DOS-Edition technisch aufgebaut ist (Lader, Protected Mode, Sound Blaster, VGA), steht
 in [DOS.md](DOS.md). Dieses Dokument setzt das nicht voraus, verweist aber an einigen Stellen
@@ -723,6 +724,50 @@ pro Sekunde sind 15 Sekunden nur gut ein Dutzend Bilder, und die Palette braucht
 38 statt 26 ms pro Bild; das Bild war also ein anderes, vermutlich eine andere Stelle der Fahrt.
 Die Demoszene war dafür 5 % schneller. Die Aufteilung hat nichts gekostet.
 
+### Ein Laptop von 2025
+
+Der dritte Rechner ist ein MSI Vector 17 HX AI A2XW mit **Intel Core Ultra 9 275HX** (Arrow
+Lake, 2025): 8 Performance- und 16 Effizienzkerne, bis 5,4 GHz, 36 MB L3-Cache. Gemessen hat ihn
+bisher nur die UEFI-Edition in Full HD, noch ohne Ton (warum, steht in
+[UEFI.md](UEFI.md#auf-dem-msi-laptop)). Alle Gesamtwerte bisher:
+
+| Rechner | Edition | Bild | Gesamtwert |
+|---|---|---|---|
+| Pentium 133 | DOS | 320 × 200 | 8,91 |
+| Core i7-4770 (2013) | DOS | 320 × 200 | 270,5 |
+| Core i7-4770 | UEFI, erste Fassung | 320 × 200, zweifach vergrößert | 620,7 |
+| Core i7-4770 | UEFI | 1920 × 1080 | 109,5 |
+| Core Ultra 9 275HX (2025) | UEFI | 1920 × 1080 | 247,1 |
+
+Vergleichen lassen sich nur Zeilen mit derselben Bildgröße. In Full HD ist der Laptop gut
+doppelt so schnell wie der Haswell, in jeder Ansicht zwischen dem 2,0- und dem 2,6-fachen:
+
+| Ansicht | Core i7-4770 | Core Ultra 9 275HX | |
+|---|---|---|---|
+| Oszilloskop | 260,9 | 609,9 | ×2,3 |
+| Spektrum 2D | 168,1 | 439,3 | ×2,6 |
+| Spektrum 3D | 178,0 | 418,7 | ×2,4 |
+| Mandelbrot | 34,3 | 72,0 | ×2,1 |
+| Würfel | 64,7 | 141,1 | ×2,2 |
+| Voxel | 61,1 | 124,4 | ×2,0 |
+| See | 81,0 | 172,3 | ×2,1 |
+| Demoszene | 242,2 | 569,9 | ×2,4 |
+| **Gesamtwert** | 109,5 | 247,1 | ×2,3 |
+
+- **Der Renderer rechnet etwa doppelt so schnell.** Mandelbrot 11,5 statt 22,7 ms, Würfel 5,4 statt
+  10,8, Voxel 6,2 statt 12,0, See 3,9 statt 7,6. Das ist derselbe Code auf einem Kern, ohne
+  AVX oder mehrere Threads. Zwölf Jahre haben also auf einem einzelnen Kern etwa das Doppelte
+  gebracht; vom Pentium 133 zum Haswell war es beim Renderer das 74- bis 128-fache.
+  Pro Takt lässt sich der Laptop nicht sauber vergleichen: Sein Zeitstempelzähler läuft mit
+  3072 MHz, wie schnell der Kern unter der Firmware wirklich lief, verrät er nicht. Im vollen
+  Turbo beider (5,4 statt 3,9 GHz) bliebe pro Takt etwa das 1,4-fache.
+- **Der Framebuffer ist fast dreimal so schnell.** Ein vollständig geändertes Full-HD-Bild
+  (8 MB) kostet 1,8 statt 4,9 ms, rund 4,6 statt 1,7 GB/s, beide Male mit Write-Combining. Der
+  alte VGA-Speicher bei A0000h kam beim Haswell unter DOS auf rund 36 MB/s (64 KB in 1,8 ms).
+- **Beim normalen Abspielen** schafft der Laptop in jeder Ansicht die vollen 70 Bilder pro
+  Sekunde, außer dem Mandelbrot-Zoom mit 66; der Haswell schafft beim Würfel und den Voxeln gut
+  60 und beim Mandelbrot-Zoom 34.
+
 ---
 
 ## Anhang: die Messungen
@@ -951,6 +996,34 @@ VOXEL          0.0  12.0   1.7   2.6   0.2  60.8
 LAKE           0.0   7.6   1.6   3.1   0.2  70.1
 DEMO SCENE     0.0   1.1   1.8   1.2   0.2  70.1
 CUBE DRAW: FACES   1.5  MANDELBROT   6.4  FILL   2.5
+```
+
+### Der MSI-Laptop unter UEFI in Full HD (Core Ultra 9 275HX), noch ohne Ton
+
+```
+RUSTRACKER BENCHMARK  15 S PER SCENE  1920 X 1080
+SCENE          FPS   MIN      MS    1ST  PIC/S
+OSCILLOSCOPE 609.9 567.4     1.6      3      -
+SPECTRUM 2D  439.3 431.0     2.3      2      -
+SPECTRUM 3D  418.7 405.0     2.4      2      -
+MANDELBROT    72.0  61.4    13.9     14   15.5
+CUBE         141.1 135.6     7.1      7   36.0
+VOXEL        124.4 116.7     8.0      4   10.3
+LAKE         172.3 165.7     5.8      4      -
+DEMO SCENE   569.9 537.4     1.8      2      -
+SCORE (GEOMETRIC MEAN OF FPS) 247.1
+
+UEFI DETAILS  CPU 3072 MHZ  MS PER FRAME
+SCENE           IN  DRAW   PAL   VGA  SND%  70HZ
+OSCILLOSCOPE   0.0   0.6   0.9   0.1   0.1  70.1
+SPECTRUM 2D    0.0   1.3   0.9   0.1   0.1  70.1
+SPECTRUM 3D    0.0   1.0   0.7   0.6   0.1  70.1
+MANDELBROT     0.0  11.5   0.5   1.8   0.1  66.1
+CUBE           0.0   5.4   0.6   1.1   0.1  70.1
+VOXEL          0.0   6.2   0.7   1.1   0.1  70.1
+LAKE           0.0   3.9   0.7   1.2   0.1  70.1
+DEMO SCENE     0.0   0.5   0.8   0.4   0.1  70.1
+CUBE DRAW: FACES   0.8  MANDELBROT   3.2  FILL   1.3
 ```
 
 ### Der Pentium 133 nach der Aufteilung in `dos/dos.rs` und `dos/play.rs` (Modus 13h)

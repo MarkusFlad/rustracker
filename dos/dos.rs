@@ -411,6 +411,16 @@ unsafe fn hda_memory(bytes: u32) -> u32 {
     BASE + (&raw mut HDA_MEM) as u32
 }
 
+/// Pointer for the HD Audio registers at physical address `hi`:`lo` (dos/hda.rs), or 0
+/// above 4 GB, which the program cannot reach without paging.
+fn hda_registers(lo: u32, hi: u32) -> usize {
+    if hi != 0 {
+        0
+    } else {
+        phys(lo)
+    }
+}
+
 /// A scan code from the keyboard controller, or -1.
 unsafe fn read_key() -> i32 {
     let st = inb(0x64);

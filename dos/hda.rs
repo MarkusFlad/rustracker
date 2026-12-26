@@ -2,8 +2,8 @@
 //! Blaster.
 //!
 //! The controller is a PCI device with its registers in a memory window. The program reads
-//! and writes them directly (DOS: 32-bit protected mode without paging; UEFI: the firmware
-//! maps memory one to one). It sends verbs to the codec over the command rings CORB and RIRB
+//! and writes them directly (DOS: 32-bit protected mode without paging, so only below 4 GB;
+//! UEFI: the firmware maps memory one to one, above 4 GB too). It sends verbs to the codec over the command rings CORB and RIRB
 //! (polled, no interrupts) and plays one output stream: a buffer of `HDA_BLOCKS` blocks,
 //! described by a list with one entry per block, which the controller reads by DMA over and
 //! over. The controller's interrupt is not used: a timer looks at the stream position several
@@ -12,7 +12,8 @@
 //! after each half. The stream position is also the clock of the display.
 //!
 //! The platform layer provides `HDA_BLOCKS`, `hda_memory` (memory below 4 GB for the rings
-//! and buffers) and `udelay` (waiting some microseconds). The codec side (finding the path from a converter to the jacks) is in
+//! and buffers), `hda_registers` (a pointer for the register window) and `udelay` (waiting
+//! some microseconds). The codec side (finding the path from a converter to the jacks) is in
 //! `src/hda_codec.rs`.
 
 use super::*;
@@ -56,7 +57,7 @@ const SD_BDPU: u32 = 0x1C;
 const TAG: u32 = 1;
 
 pub(super) static mut HDA: bool = false; // sound plays over HD Audio
-static mut BAR: u32 = 0; // physical address of the registers
+static mut REGS: usize = 0; // pointer for the register window (from `hda_registers`)
 static mut SD: u32 = 0; // offset of the output stream descriptor
 static mut CAD: u32 = 0; // codec address
 static mut CORB: u32 = 0; // physical addresses (in the memory from `hda_memory`)
@@ -83,22 +84,22 @@ static mut PLAN: Plan = EMPTY_PLAN;
 pub(super) const HDA_MEM_BYTES: u32 = 3200 + HDA_BLOCKS * BLOCK * 4 + 256 + 128;
 
 unsafe fn r8(off: u32) -> u32 {
-    peek8(phys(BAR + off) as *const u8)
+    peek8((REGS + off as usize) as *const u8)
 }
 unsafe fn r16(off: u32) -> u32 {
-    peek16(phys(BAR + off) as *const u16)
+    peek16((REGS + off as usize) as *const u16)
 }
 unsafe fn r32(off: u32) -> u32 {
-    peek32(phys(BAR + off) as *const u32)
+    peek32((REGS + off as usize) as *const u32)
 }
 unsafe fn w8(off: u32, v: u32) {
-    poke8(phys(BAR + off) as *mut u8, v);
+    poke8((REGS + off as usize) as *mut u8, v);
 }
 unsafe fn w16(off: u32, v: u32) {
-    poke16(phys(BAR + off) as *mut u16, v);
+    poke16((REGS + off as usize) as *mut u16, v);
 }
 unsafe fn w32(off: u32, v: u32) {
-    poke32(phys(BAR + off) as *mut u32, v);
+    poke32((REGS + off as usize) as *mut u32, v);
 }
 
 /// Waits until `(r8(off) & mask) == want`, at most about 10 ms.
@@ -268,9 +269,9 @@ unsafe fn log_bdf(bus: u32, dev: u32, f: u32) {
     log_hex(f, 1);
 }
 
-/// Looks for an HD Audio controller (PCI class 0403h) with a codec that has an analog output,
-/// sets it up and switches the output on, the volume amplifiers at step `vol` of `vmax`.
-/// Tells in the log what it found.
+/// Looks for an HD Audio controller with a codec that has an analog output, sets it up and
+/// switches the output on, the volume amplifiers at step `vol` of `vmax`. Tells in the log
+/// what it found. Every controller is tried in turn, until one plays (see [`hda_class`]).
 ///
 /// # Returns
 /// True if the sound can play over HD Audio (then [`hda_start`] starts it).
@@ -296,7 +297,7 @@ pub(super) unsafe fn hda_init(vol: u32, vmax: u32) -> bool {
                         }
                     } else {
                         let display = bus == 0 && dev == 3 && id & 0xFFFF == 0x8086;
-                        if pci_read(bus, dev, f, 8) >> 16 == 0x0403
+                        if hda_class(id, pci_read(bus, dev, f, 8))
                             && display == (pass == 1)
                             && controller(bus, dev, f, id, vol, vmax)
                         {
@@ -317,14 +318,30 @@ pub(super) unsafe fn hda_init(vol: u32, vmax: u32) -> bool {
     false
 }
 
+/// True if the PCI device with vendor and device `id` and class register `class` (offset 8)
+/// is an HD Audio controller: class 0403h ("audio device"), or 0401h ("multimedia audio
+/// controller") from Intel. Since Skylake, Intel's controller has a DSP for microphones and
+/// the like; when the firmware switches it on, the controller reports 0401h (or 0403h with
+/// programming interface 80h), but its HD Audio registers work as before. Linux treats it the
+/// same way when it uses its ordinary HD Audio driver.
+fn hda_class(id: u32, class: u32) -> bool {
+    let c = class >> 16;
+    c == 0x0403 || (c == 0x0401 && id & 0xFFFF == 0x8086)
+}
+
 /// Tries the controller at `bus:dev.f` (vendor and device `id`).
 unsafe fn controller(bus: u32, dev: u32, f: u32, id: u32, vol: u32, vmax: u32) -> bool {
+    let class = pci_read(bus, dev, f, 8);
+    let dsp = class >> 16 == 0x0401 || (class >> 8) & 0xFF == 0x80;
     log(b"HD Audio at ");
     log_bdf(bus, dev, f);
     log(b" (");
     log_hex(id & 0xFFFF, 4);
     log(b":");
     log_hex(id >> 16, 4);
+    if dsp {
+        log(b", with DSP");
+    }
     log(b"): ");
     let bar = pci_read(bus, dev, f, 0x10);
     let high = if bar & 6 == 4 {
@@ -332,11 +349,15 @@ unsafe fn controller(bus: u32, dev: u32, f: u32, id: u32, vol: u32, vmax: u32) -
     } else {
         0
     };
-    if bar & 1 != 0 || high != 0 || bar & 0xFFFF_FFF0 == 0 {
+    if bar & 1 != 0 || (high == 0 && bar & 0xFFFF_FFF0 == 0) {
+        log(b"no memory window\r\n");
+        return false;
+    }
+    REGS = hda_registers(bar & 0xFFFF_FFF0, high);
+    if REGS == 0 {
         log(b"registers not reachable (above 4 GB)\r\n");
         return false;
     }
-    BAR = bar & 0xFFFF_FFF0;
     PCI_BUS = bus;
     PCI_DEV = dev;
     PCI_FN = f;
@@ -358,7 +379,22 @@ unsafe fn controller(bus: u32, dev: u32, f: u32, id: u32, vol: u32, vmax: u32) -
         let d = pci_read(bus, dev, f, 0x78);
         pci_write(bus, dev, f, 0x78, d & 0xFFFF_F7FF);
     }
-    if !reset() {
+    if dsp && (r8(3) != 1 || r8(2) != 0) {
+        // HD Audio 1.0 (VMAJ, VMIN): not some other DSP of class 0401h
+        log(b"not HD Audio\r\n");
+        return false;
+    }
+    // with a DSP (Skylake and later), as Linux does: no dynamic clock gating of the link
+    // during its reset (CGCTL bit 6, MISCBDCGE), else the codecs may not announce themselves
+    let cgctl = pci_read(bus, dev, f, 0x48);
+    if dsp {
+        pci_write(bus, dev, f, 0x48, cgctl & 0xFFFF_FFBF);
+    }
+    let out_of_reset = reset();
+    if dsp {
+        pci_write(bus, dev, f, 0x48, cgctl);
+    }
+    if !out_of_reset {
         log(b"does not leave its reset\r\n");
         return false;
     }
