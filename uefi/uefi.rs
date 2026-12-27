@@ -2005,7 +2005,7 @@ unsafe fn poll_now() {
 unsafe fn timer_start() -> bool {
     let mut b = 0;
     while b < OUT.blocks {
-        fill_block(b);
+        fill_block(b, b);
         b += 1;
     }
     NEXT_BLOCK = 0;
