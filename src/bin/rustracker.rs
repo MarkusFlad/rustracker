@@ -269,11 +269,11 @@ struct App {
     gc: c_ulong,
     visual: *mut XVisual,
     depth: c_int,
-    /// The XImage of the current framebuffer size (null until the first frame).
+    /// The XImage of the current window size (null until the first frame).
     img: *mut XImage,
     img_w: i32,
     img_h: i32,
-    /// The frame in the pixel values X11 wants, one u32 per pixel of the framebuffer.
+    /// The frame in the pixel values X11 wants, one u32 per pixel of the window.
     /// `XCreateImage` takes the buffer over and `XDestroyImage` frees it, so the raw
     /// pointer is Xlib's property; Rust never frees it (a second free would crash).
     xbuf: *mut u32,
@@ -323,7 +323,12 @@ impl App {
                 BUTTON_PRESS => {
                     let e = unsafe { &*(ev.as_ptr().cast::<XButtonEvent>()) };
                     if e.button == 1 {
-                        let act = vis_pointer(e.x, e.y);
+                        // the frame may be scaled up to the window; map the click
+                        // back to framebuffer pixels of the last frame
+                        let act = vis_pointer(
+                            e.x * vis_width() / self.win_w.max(1),
+                            e.y * vis_height() / self.win_h.max(1),
+                        );
                         self.act(act);
                     }
                 }
@@ -653,7 +658,7 @@ impl App {
         self.last_ms
     }
 
-    /// (Re)creates the conversion buffer and the XImage for a framebuffer of w x h.
+    /// (Re)creates the conversion buffer and the XImage for a window of w x h.
     fn make_image(&mut self, w: i32, h: i32) {
         unsafe {
             if !self.img.is_null() {
@@ -680,21 +685,37 @@ impl App {
         self.img_h = h;
     }
 
-    /// Draws one frame: the renderer, the pixel conversion and the blit.
+    /// Draws one frame: the renderer, the pixel conversion and the blit. The renderer
+    /// clamps the frame to its buffer; when the window is bigger than that, the
+    /// conversion scales the frame up to the window (nearest neighbour), the way the
+    /// browser edition stretches its canvas.
     fn present(&mut self, now: f64) {
         let fb = vis_frame(now, self.win_w, self.win_h, 1.0);
         let w = vis_width();
         let h = vis_height();
-        if w != self.img_w || h != self.img_h {
-            self.make_image(w, h);
+        let dw = (self.win_w as usize).max(1);
+        let dh = (self.win_h as usize).max(1);
+        if dw != self.img_w as usize || dh != self.img_h as usize {
+            self.make_image(self.win_w.max(1), self.win_h.max(1));
         }
-        let n = (w as usize) * (h as usize);
-        let src = unsafe { core::slice::from_raw_parts(fb, n) };
-        let dst = unsafe { core::slice::from_raw_parts_mut(self.xbuf, n) };
-        for (o, p) in dst.iter_mut().zip(src) {
-            // the renderer's pixels are 0xaa_bb_gg_rr, X11 TrueColor wants 0x00_rr_gg_bb:
-            // swapping brings the red byte up top, shifting drops the alpha
-            *o = p.swap_bytes() >> 8;
+        let src = unsafe { core::slice::from_raw_parts(fb, (w as usize) * (h as usize)) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.xbuf, dw * dh) };
+        if (w as usize, h as usize) == (dw, dh) {
+            for (o, p) in dst.iter_mut().zip(src) {
+                // the renderer's pixels are 0xaa_bb_gg_rr, X11 TrueColor wants
+                // 0x00_rr_gg_bb: swapping brings the red byte up top, shifting drops
+                // the alpha
+                *o = p.swap_bytes() >> 8;
+            }
+        } else {
+            // nearest neighbour: one source column and row per destination one
+            let cx: Vec<usize> = (0..dw).map(|x| x * w as usize / dw).collect();
+            for (y, row) in dst.chunks_mut(dw).enumerate() {
+                let srow = &src[(y * h as usize / dh) * (w as usize)..];
+                for (o, &sx) in row.iter_mut().zip(&cx) {
+                    *o = srow[sx].swap_bytes() >> 8;
+                }
+            }
         }
         unsafe {
             XPutImage(
@@ -706,8 +727,8 @@ impl App {
                 0,
                 0,
                 0,
-                w as c_uint,
-                h as c_uint,
+                self.win_w as c_uint,
+                self.win_h as c_uint,
             );
             XFlush(self.disp);
         }
@@ -728,8 +749,16 @@ fn main() {
     let song = args
         .next()
         .unwrap_or_else(|| "www/drozerix_-_neon_techno.mod".to_string());
-    let width: i32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(1280);
-    let height: i32 = args.next().and_then(|s| s.parse().ok()).unwrap_or(800);
+    let width: i32 = args
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1280)
+        .max(1);
+    let height: i32 = args
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(800)
+        .max(1);
 
     // RTRACK with T<n>: quit after n seconds of playback (the hook of the other editions)
     let mut quit_ms = 0.0f64;
