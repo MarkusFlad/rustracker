@@ -274,7 +274,9 @@ struct App {
     img_w: i32,
     img_h: i32,
     /// The frame in the pixel values X11 wants, one u32 per pixel of the framebuffer.
-    xbuf: Vec<u32>,
+    /// `XCreateImage` takes the buffer over and `XDestroyImage` frees it, so the raw
+    /// pointer is Xlib's property; Rust never frees it (a second free would crash).
+    xbuf: *mut u32,
     /// The wanted window size; the renderer clamps it to its buffer.
     win_w: i32,
     win_h: i32,
@@ -327,8 +329,10 @@ impl App {
                 }
                 CONFIGURE_NOTIFY => {
                     let e = unsafe { &*(ev.as_ptr().cast::<XConfigureEvent>()) };
-                    self.win_w = e.width;
-                    self.win_h = e.height;
+                    // a degenerate size (0 or negative, e.g. while iconified) must never
+                    // reach the buffer arithmetic
+                    self.win_w = e.width.max(1);
+                    self.win_h = e.height.max(1);
                 }
                 CLIENT_MESSAGE => {
                     let e = unsafe { &*(ev.as_ptr().cast::<XClientMessageEvent>()) };
@@ -653,26 +657,27 @@ impl App {
     fn make_image(&mut self, w: i32, h: i32) {
         unsafe {
             if !self.img.is_null() {
+                // destroys the old image and frees its buffer (Xlib owns it)
                 XDestroyImage(self.img);
             }
-        }
-        self.xbuf = vec![0u32; (w as usize) * (h as usize)];
-        self.img_w = w;
-        self.img_h = h;
-        unsafe {
+            let mut buf = vec![0u32; (w as usize) * (h as usize)];
+            self.xbuf = buf.as_mut_ptr();
+            std::mem::forget(buf);
             self.img = XCreateImage(
                 self.disp,
                 self.visual,
                 self.depth,
                 Z_PIXMAP,
                 0,
-                self.xbuf.as_mut_ptr().cast(),
+                self.xbuf.cast(),
                 w,
                 h,
                 32,
                 w * 4,
             );
         }
+        self.img_w = w;
+        self.img_h = h;
     }
 
     /// Draws one frame: the renderer, the pixel conversion and the blit.
@@ -683,8 +688,10 @@ impl App {
         if w != self.img_w || h != self.img_h {
             self.make_image(w, h);
         }
-        let src = unsafe { core::slice::from_raw_parts(fb, (w as usize) * (h as usize)) };
-        for (o, p) in self.xbuf.iter_mut().zip(src) {
+        let n = (w as usize) * (h as usize);
+        let src = unsafe { core::slice::from_raw_parts(fb, n) };
+        let dst = unsafe { core::slice::from_raw_parts_mut(self.xbuf, n) };
+        for (o, p) in dst.iter_mut().zip(src) {
             // the renderer's pixels are 0xaa_bb_gg_rr, X11 TrueColor wants 0x00_rr_gg_bb:
             // swapping brings the red byte up top, shifting drops the alpha
             *o = p.swap_bytes() >> 8;
@@ -831,7 +838,7 @@ fn main() {
         img: core::ptr::null_mut(),
         img_w: 0,
         img_h: 0,
-        xbuf: Vec::new(),
+        xbuf: core::ptr::null_mut(),
         win_w: width,
         win_h: height,
         wm_delete: wm_delete[0],
