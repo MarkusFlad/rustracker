@@ -241,7 +241,7 @@ extern "C" {
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 const SND_PCM_FORMAT_S16_LE: c_int = 2;
-const SND_PCM_STATE_XRUN: c_int = 4;
+const SND_PCM_STATE_RUNNING: c_int = 3;
 
 // ------------------------------------------------------------------ the program
 
@@ -249,8 +249,10 @@ const SND_PCM_STATE_XRUN: c_int = 4;
 const RATE: u32 = 44100;
 /// Frames per block: one renderer slot, as in the DOS edition.
 const BLOCK: usize = 1024;
-/// Requested latency of the card in microseconds (it makes the buffer four periods).
-const LATENCY_US: c_uint = 60_000;
+/// Requested latency of the card in microseconds. A heavy view slows the loop down and the
+/// blocks it misses are written in a burst on the next turn; the bigger buffer gives those
+/// bursts room, so the card does not run dry while a frame is being drawn.
+const LATENCY_US: c_uint = 120_000;
 /// Volume steps above silence, 4 dB apart, and their gain in 1/1024 (as in the DOS edition).
 const VOL_MAX: u32 = 15;
 const VOL_GAINS: [i32; 16] = [
@@ -296,7 +298,6 @@ struct App {
     pending: Vec<f32>,
     /// order, row, pattern, speed, tempo, nch, t (ms) of the pending block.
     pend_meta: [u32; 7],
-    pend_ready: bool,
     /// Toggles every slot: the spectrum is only computed for every other one.
     spec_turn: bool,
     /// The last spectrum (2049 power values).
@@ -491,32 +492,46 @@ impl App {
         };
     }
 
-    /// One block to the card when it has room for one; recovers from an underrun.
+    /// Fills the card with blocks as long as it has room for one. A heavy view (the
+    /// Mandelbrot picture, say) slows the loop down; the next call then writes the blocks
+    /// that are missing, like the DOS edition refills the blocks its DMA has consumed. An
+    /// error stops the burst; the loop simply tries again on its next turn.
     fn write_audio(&mut self) {
-        let avail = unsafe { snd_pcm_avail_update(self.pcm) };
-        if avail < 0 {
-            unsafe { snd_pcm_recover(self.pcm, avail as c_int, 1) };
-            if unsafe { snd_pcm_state(self.pcm) } == SND_PCM_STATE_XRUN {
-                unsafe { snd_pcm_prepare(self.pcm) };
-                unsafe { snd_pcm_start(self.pcm) };
+        loop {
+            let avail = unsafe { snd_pcm_avail_update(self.pcm) };
+            if avail < 0 {
+                self.pcm_error(avail as c_int);
+                return;
             }
-            return;
+            if (avail as usize) < BLOCK {
+                return;
+            }
+            if !self.fill_block() {
+                return;
+            }
         }
-        if (avail as usize) >= BLOCK {
-            self.fill_block();
+    }
+
+    /// Recovers the card from an error (`err`, a negative ALSA number) and gets it running
+    /// again. After an underrun the card sits prepared but not started, and its writes then
+    /// pile up unheard for ever, so any state but running is prepared and started here.
+    fn pcm_error(&mut self, err: c_int) {
+        unsafe { snd_pcm_recover(self.pcm, err, 1) };
+        if unsafe { snd_pcm_state(self.pcm) } != SND_PCM_STATE_RUNNING {
+            unsafe { snd_pcm_prepare(self.pcm) };
+            unsafe { snd_pcm_start(self.pcm) };
         }
     }
 
     /// Renders (or silence, when paused) one block, applies the volume, writes it to the
-    /// card and captures it for the renderer.
-    fn fill_block(&mut self) {
+    /// card and captures it for the renderer; `false` when the card rejected the block.
+    fn fill_block(&mut self) -> bool {
         if self.paused {
             // silence, so the clock of the display keeps running (like the DOS edition)
             for s in self.sbuf.iter_mut() {
                 *s = 0;
             }
-            self.write_samples(BLOCK);
-            return;
+            return self.write_samples(BLOCK);
         }
         let mix = mp_render(BLOCK);
         let g = self.gain;
@@ -525,13 +540,18 @@ impl App {
             let v = (*s * g).clamp(-1.0, 1.0);
             *o = (v * 32767.0) as i16;
         }
-        self.write_samples(BLOCK);
+        if !self.write_samples(BLOCK) {
+            return false;
+        }
+        // every block is a renderer slot of its own (the ring holds eight of them)
         self.capture(mix);
+        self.commit_pending();
         self.mixed += 1;
+        true
     }
 
     /// Writes one block of the sample buffer (frames, not bytes) to the card.
-    fn write_samples(&mut self, frames: usize) {
+    fn write_samples(&mut self, frames: usize) -> bool {
         let mut done = 0usize;
         while done < frames {
             let r = unsafe {
@@ -542,12 +562,13 @@ impl App {
                 )
             };
             if r < 0 {
-                unsafe { snd_pcm_recover(self.pcm, r as c_int, 1) };
-                break;
+                self.pcm_error(r as c_int);
+                return false;
             }
             done += r as usize;
         }
         self.written += done as u64;
+        true
     }
 
     /// The block's channel scopes and master signal, and the song position, for the next
@@ -571,7 +592,6 @@ impl App {
             nch as u32,
             ((self.mixed * BLOCK as u64 * 1000) / RATE as u64) as u32,
         ];
-        self.pend_ready = true;
     }
 
     /// Copies the captured block into a renderer slot and commits it.
@@ -611,7 +631,6 @@ impl App {
             self.pend_meta[5],
             RATE as f64,
         );
-        self.pend_ready = false;
     }
 
     /// The time of the audio being heard (ms since the start): the frames handed to the
@@ -828,7 +847,6 @@ fn main() {
         fullscreen: false,
         pending: vec![0.0; (8 + 2) * 1024],
         pend_meta: [0; 7],
-        pend_ready: false,
         spec_turn: false,
         spec: Vec::new(),
         quit: false,
@@ -848,9 +866,6 @@ fn main() {
             break;
         }
         app.write_audio();
-        if app.pend_ready {
-            app.commit_pending();
-        }
         let now = app.audio_ms();
         if quit_ms > 0.0 && now >= quit_ms {
             break;
