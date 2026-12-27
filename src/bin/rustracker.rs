@@ -685,8 +685,9 @@ impl App {
         }
         let src = unsafe { core::slice::from_raw_parts(fb, (w as usize) * (h as usize)) };
         for (o, p) in self.xbuf.iter_mut().zip(src) {
-            // the renderer's pixels are 0xff_bb_gg_rr, X11 TrueColor wants 0x00_rr_gg_bb
-            *o = p.swap_bytes() & 0x00ff_ffff;
+            // the renderer's pixels are 0xaa_bb_gg_rr, X11 TrueColor wants 0x00_rr_gg_bb:
+            // swapping brings the red byte up top, shifting drops the alpha
+            *o = p.swap_bytes() >> 8;
         }
         unsafe {
             XPutImage(
