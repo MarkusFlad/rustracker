@@ -13,6 +13,7 @@ kompiliert und spielt im Browser über ein AudioWorklet ab. Dazu gibt es ein Osz
 - [▶ Promo-Video](https://markusflad.github.io/rustracker/video/): gut eine Minute Rustracker, gerendert vom Rustracker selbst
 - [▶ DOS-Edition](https://markusflad.github.io/rustracker/dos/): derselbe Rust-Code für Pentium, VGA 320×200 und Sound Blaster, mit Screenshots aus DOSBox und der ZIP für einen echten PC oder DOSBox
 - [▶ UEFI-Edition](https://markusflad.github.io/rustracker/dos/#uefi): das DOS-Programm als `BOOTX64.EFI` für heutige PCs, die kein DOS mehr starten, zum Booten vom USB-Stick
+- **Linux-Edition**: derselbe Rust-Code als natives Programm unter Linux, Grafik über X11 und Ton über ALSA, handgeschriebene FFI ohne Crate; Details im Abschnitt Linux-Edition
 
 [![Promo-Video](https://markusflad.github.io/rustracker/video/rustracker_thumbnail.jpg)](https://markusflad.github.io/rustracker/video/)
 
@@ -28,7 +29,7 @@ Die Oberfläche ist in allen Editionen englisch beschriftet.
 | ![Spektrum 3D](docs/screenshots/spektrum-3d.jpg)<br>**Spektrum 3D**: die letzten 4 Sekunden in die Tiefe | ![Mandelbrot-Zoom](docs/screenshots/mandelbrot.jpg)<br>**Mandelbrot-Zoom** im Takt der Musik |
 | ![Würfel](docs/screenshots/wuerfel.jpg)<br>**Würfel** mit sechs Live-Flächen | ![Voxel-Landschaft](docs/screenshots/voxel.jpg)<br>**Voxel-Landschaft** aus dem Mandelbrot-Zoom |
 | ![See aus Voxeln](docs/screenshots/see.jpg)<br>**See aus Voxeln**: Bass und Takt erzeugen Wellen | ![Demoszene](docs/screenshots/demo.jpg)<br>**Demoszene**: Copper-Bars, Plasma, Rotozoomer, Rasterzeilen, Sinus-Scroller |
-| ![Framebuffer-Edition](docs/screenshots/framebuffer.jpg)<br>**Framebuffer-Edition**: jedes Pixel in Rust gezeichnet | |
+| ![Framebuffer-Edition](docs/screenshots/framebuffer.jpg)<br>**Framebuffer-Edition**: jedes Pixel in Rust gezeichnet | ![Linux-Edition](docs/screenshots/linux.png)<br>**Linux-Edition**: Fenster unter X11, Ton über ALSA |
 
 ## Starten
 
@@ -298,7 +299,7 @@ SCORE (GEOMETRIC MEAN OF FPS) 58.5
 | SCORE | geometrisches Mittel der FPS, damit eine schnelle Szene keine langsame überdeckt |
 
 Starten:
-- Framebuffer-Edition und DOS: Taste **B** (noch einmal B bricht ab, jede Taste schließt die Tabelle).
+- Framebuffer-Edition, DOS und Linux-Edition: Taste **B** (noch einmal B bricht ab, jede Taste schließt die Tabelle).
 - Klassische Edition: Knopf **Benchmark**; die Tabelle erscheint unter der Kopfzeile.
 - Im Browser startet `?bench` bzw. `?bench=SEKUNDEN` in der Adresse den Benchmark mit dem ersten Klick
   (Audio braucht eine Geste), z. B. [fb/?bench](https://markusflad.github.io/rustracker/fb/?bench).
@@ -340,7 +341,7 @@ Edition fragt Rust nach der Szene (`vis_bench_tick`, `vis_bench_view`) und zeich
 
 | Job | Prüft |
 |---|---|
-| **Rust** | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo doc` (jedes öffentliche Element dokumentiert, keine kaputten Links), `cargo test`, natives Rendern der drei Songs |
+| **Rust** | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo doc` (jedes öffentliche Element dokumentiert, keine kaputten Links), `cargo test` (baut auch die Linux-Edition, die gegen X11 und ALSA linkt), natives Rendern der drei Songs |
 | **WebAssembly** | Build mit `cargo` für `wasm32-unknown-unknown` **und** über `preview/minicore.rs`. Der zweite Build stellt sicher, dass die Bibliothek weiterhin nur den Sprachkern nutzt. Dazu kommt der Mandelbrot-SIMD-Kern (`mandel.wasm`). Danach laufen in Node `tests/wasm_smoke.mjs` (Exporte, Laden, Klang, FFT, Vergleich mit dem nativen Rendern auf ±2 LSB) und `tests/vis_smoke.mjs` (Framebuffer-Renderer, mit und ohne SIMD-Kern). Zum Schluss werden die Skripte beider Seiten geprüft und die Website als Artefakt `site` gebaut. |
 | **Songs** | Erzeugt die beiden eigenen Songs neu aus `songs/*.py` und prüft, dass der Rust-Player sie abspielt |
 | **Video** | Nicht bei Pull Requests: rendert das Promo-Video mit `tools/promo/make_video.sh` (siehe unten) und stellt es als Artefakt `video` bereit |
@@ -474,6 +475,27 @@ gab es dort zunächst keinen: Der Treiber kannte Intels Controller mit eingescha
 nicht und versuchte nur den HDMI-Ton der Grafikkarte. Danach erreichte er den Controller, aber dessen Codec
 antwortete nicht, weil die Firmware DMA in nicht freigegebenen Speicher sperrt. Seit der Treiber seine Puffer über das
 PCI-I/O-Protokoll der Firmware freigibt, spielt auch der Laptop mit Ton ([Einzelheiten](docs/UEFI.md#auf-dem-msi-laptop)).
+
+## Linux-Edition (`src/bin/rustracker.rs`)
+
+![Linux-Edition, 1280×800](docs/screenshots/linux.png)
+
+Derselbe Rust-Code als natives Programm unter Linux: Grafik über X11, Ton über ALSA. Wie die
+DOS- und UEFI-Edition ohne Abhängigkeiten: die wenigen Systemfunktionen sind von Hand
+deklariert, kein Crate und kein Build-Skript.
+
+```sh
+cargo run --release --bin rustracker                     # Fenster 1280×800, Demo-Song
+cargo run --release --bin rustracker song.mod 1280 800   # eigener Song, eigene Fenstergröße
+```
+
+Zur Laufzeit genügen `libX11` und `libasound`. Escape beendet das Programm; space spielt
+/pausiert, s stoppt, v wechselt die Ansicht, 3 die Dimension des Spektrums, p die Palette, r
+die Voxelauflösung, f Vollbild und b der Benchmark; links und rechts blättern durch die
+Orderliste, hoch und runter (oder + und −) stellen die Lautstärke ein. Die Knöpfe der Leiste
+und die Einträge der Orderliste sind klickbar. Der Benchmark schreibt seine Tabelle, sobald
+sie erscheint, auf `stdout`; die Umgebungsvariable `RTRACK` mit `T<n>` beendet das Programm
+nach n Sekunden Abspielzeit, wie der Hook der automatisierten Tests der anderen Editionen.
 
 ## Promo-Video
 
