@@ -28,6 +28,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Tools (X11 and ALSA for the Linux edition)
+        # the rustracker bin links against libX11 and libasound (hand-written FFI)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libasound2-dev
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy

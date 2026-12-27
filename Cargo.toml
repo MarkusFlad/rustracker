@@ -16,6 +16,11 @@ path = "src/bin/mod2wav.rs"
 name = "fbshot"
 path = "src/bin/fbshot.rs"
 
+# The Linux edition: a window on X11, sound via ALSA (hand-written FFI, no crates).
+[[bin]]
+name = "rustracker"
+path = "src/bin/rustracker.rs"
+
 [profile.release]
 opt-level = 3
 lto = true
