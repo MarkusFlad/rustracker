@@ -65,7 +65,6 @@ pub(super) static mut OUT: Out = Out {
 // shared between the sound "interrupt" and the main loop
 pub(super) static mut N_IRQ: u32 = 0; // blocks played
 pub(super) static mut NEXT_BLOCK: u32 = 0; // the block the next "interrupt" refills
-pub(super) static mut MIXED: u32 = 0; // blocks mixed so far
 pub(super) static mut PAUSED: u32 = 0;
 pub(super) static mut PEND_READY: u32 = 0;
 static mut PENDING: [f32; 10 * 1024] = [0.0; 10 * 1024];
@@ -168,13 +167,16 @@ pub(super) fn log_text(t: &TextBuf) {
 /// watchdog fires.
 pub(super) unsafe fn block_done() -> bool {
     let h = NEXT_BLOCK;
+    // block `h` plays again once the rest of the buffer has: `OUT.blocks` after the one that
+    // has just ended (number `N_IRQ`)
+    let at = N_IRQ + OUT.blocks;
     if HAS_TSC {
         let t = rt_tsc();
-        fill_block(h);
+        fill_block(h, at);
         let d = (rt_tsc() - t) as u32;
         poke32(&raw mut IRQ_CYC, peek32(&raw const IRQ_CYC) + d);
     } else {
-        fill_block(h);
+        fill_block(h, at);
     }
     NEXT_BLOCK = (h + 1) % OUT.blocks;
     N_IRQ += 1;
@@ -649,8 +651,10 @@ pub(super) unsafe fn audio_ms() -> f64 {
 // ------------------------------------------------------------------ mixing
 
 /// Mixes the next block into block `h` of the output buffer and captures it for the
-/// renderer.
-pub(super) unsafe fn fill_block(h: u32) {
+/// renderer. `at` is the time it will be heard, in blocks on the clock of the display
+/// (`N_IRQ`, see [`audio_ms`]). That clock runs through pauses, so the time stamps must come
+/// from it: a count of the mixed blocks stands still and falls behind.
+pub(super) unsafe fn fill_block(h: u32, at: u32) {
     let dst = phys(OUT.buf + h * OUT.block_bytes);
     if peek32(&raw const PAUSED) != 0 {
         let fill = if OUT.sixteen { 0 } else { 0x80 };
@@ -679,8 +683,7 @@ pub(super) unsafe fn fill_block(h: u32) {
         }
         i += 1;
     }
-    capture(mix);
-    MIXED += 1;
+    capture(mix, at);
 }
 
 /// `v` limited to the range of a 16-bit sample.
@@ -700,8 +703,9 @@ pub(super) fn soft_volume(v: i32, g: i32) -> i32 {
     (v * g) >> 10
 }
 
-/// The block's channel scopes and master signal (like a worklet message).
-unsafe fn capture(mix: usize) {
+/// The block's channel scopes and master signal (like a worklet message), heard from block
+/// `at` of the display's clock on.
+unsafe fn capture(mix: usize, at: u32) {
     let nch = mp_num_channels() as usize;
     let n = if nch > 8 { 8 } else { nch };
     let ch = mp_channels_ptr() as usize;
@@ -723,7 +727,7 @@ unsafe fn capture(mix: usize) {
         mp_speed(),
         mp_tempo(),
         n as u32,
-        (MIXED as f64 * BLOCK as f64 * 1000.0 / OUT.rate as f64) as u32,
+        (at as f64 * BLOCK as f64 * 1000.0 / OUT.rate as f64) as u32,
     ];
     poke32(&raw mut PEND_READY, 1);
 }

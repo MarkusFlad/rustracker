@@ -858,8 +858,8 @@ unsafe fn setup_dma_buffer(p: u32, len: u32) -> bool {
 
 /// Fills both halves, programs DMA and DSP, unmasks the interrupt and starts playback.
 unsafe fn sb_start() {
-    fill_block(0);
-    fill_block(1);
+    fill_block(0, 0);
+    fill_block(1, 1);
     NEXT_BLOCK = 0;
     let bytes = 2 * OUT.block_bytes;
     if OUT.sixteen {
@@ -983,8 +983,8 @@ unsafe fn pit_position() -> u32 {
 /// [`rust_irq`] mixes the next one into the buffer that nobody plays. The renderer gets the
 /// same data at the same pace as with sound.
 unsafe fn timer_start() {
-    fill_block(0);
-    fill_block(1);
+    fill_block(0, 0);
+    fill_block(1, 1);
     NEXT_BLOCK = 0;
     if HDA && !hda_start() {
         // the stream does not move: the pictures go on without sound, clocked by the timer
@@ -1619,7 +1619,7 @@ pub extern "C" fn rust_selftest(m: *const u8, len: u32, secs: u32, view: u32, ou
         if check && MISMATCH > 0 {
             return 254;
         }
-        MIXED
+        N_IRQ
     }
 }
 
@@ -1779,7 +1779,7 @@ pub extern "C" fn rust_selftest_log(len: *mut u32) -> u32 {
 
 unsafe fn rust_sb_irq_selftest() {
     let h = NEXT_BLOCK;
-    fill_block(h);
+    fill_block(h, N_IRQ); // heard at once: the test has no buffer ahead
     NEXT_BLOCK = h ^ 1;
     N_IRQ += 1;
 }
