@@ -280,7 +280,10 @@ struct App {
     /// The wanted window size; the renderer clamps it to its buffer.
     win_w: i32,
     win_h: i32,
+    /// The close protocol: `WM_DELETE_WINDOW` is the request itself, `WM_PROTOCOLS` the
+    /// message type XWayland wraps it in.
     wm_delete: XAtom,
+    wm_protocols: XAtom,
     net_state: XAtom,
     net_full: XAtom,
     pcm: *mut SndPcm,
@@ -341,7 +344,13 @@ impl App {
                 }
                 CLIENT_MESSAGE => {
                     let e = unsafe { &*(ev.as_ptr().cast::<XClientMessageEvent>()) };
-                    if e.message_type == self.wm_delete {
+                    // two shapes of the close request: the ICCCM one carries
+                    // WM_DELETE_WINDOW as the message type, XWayland wraps it in a
+                    // WM_PROTOCOLS message with WM_DELETE_WINDOW as the first word
+                    let close = e.message_type == self.wm_delete
+                        || (e.message_type == self.wm_protocols
+                            && e.data[0] as XAtom == self.wm_delete);
+                    if close {
                         self.quit = true;
                     }
                 }
@@ -818,6 +827,7 @@ fn main() {
     };
     unsafe { XSetClassHint(disp, win, &class) };
     let mut wm_delete = [atom(disp, "WM_DELETE_WINDOW")];
+    let wm_protocols = atom(disp, "WM_PROTOCOLS");
     unsafe { XSetWMProtocols(disp, win, wm_delete.as_mut_ptr(), 1) };
     let mask = KEY_PRESS_MASK | BUTTON_PRESS_MASK | EXPOSURE_MASK | STRUCTURE_NOTIFY_MASK;
     unsafe { XSelectInput(disp, win, mask) };
@@ -871,6 +881,7 @@ fn main() {
         win_w: width,
         win_h: height,
         wm_delete: wm_delete[0],
+        wm_protocols,
         net_state: atom(disp, "_NET_WM_STATE"),
         net_full: atom(disp, "_NET_WM_STATE_FULLSCREEN"),
         pcm,
