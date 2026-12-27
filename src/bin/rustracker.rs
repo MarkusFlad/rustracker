@@ -289,9 +289,8 @@ struct App {
     pcm: *mut SndPcm,
     /// One block of 16-bit stereo samples on their way to the card.
     sbuf: Vec<i16>,
-    /// Frames handed to the card and blocks mixed so far (the slot clock).
+    /// Frames handed to the card; the slot clock, it runs through pauses like [`Self::audio_ms`].
     written: u64,
-    mixed: u64,
     /// Playback time in ms, never runs backwards.
     last_ms: f64,
     paused: bool,
@@ -564,7 +563,6 @@ impl App {
         // every block is a renderer slot of its own (the ring holds eight of them)
         self.capture(mix);
         self.commit_pending();
-        self.mixed += 1;
         true
     }
 
@@ -608,7 +606,10 @@ impl App {
             mp_speed(),
             mp_tempo(),
             nch as u32,
-            ((self.mixed * BLOCK as u64 * 1000) / RATE as u64) as u32,
+            // the card clock (the time this block starts in the frames handed to the
+            // card), the same clock as the display (audio_ms): it runs through pauses,
+            // while a content clock stops and ages every history row out of the 3D view
+            (((self.written - BLOCK as u64) * 1000) / RATE as u64) as u32,
         ];
     }
 
@@ -887,7 +888,6 @@ fn main() {
         pcm,
         sbuf: vec![0i16; BLOCK * 2],
         written: 0,
-        mixed: 0,
         last_ms: 0.0,
         paused: false,
         volume: VOL_MAX,
