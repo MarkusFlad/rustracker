@@ -589,6 +589,7 @@ impl App {
             self.spec_turn = !self.spec_turn;
             if self.spec_turn || self.spec.is_empty() {
                 let sp = mp_spectrum(4096);
+                self.spec.resize(2049, 0.0);
                 self.spec
                     .copy_from_slice(unsafe { core::slice::from_raw_parts(sp, 2049) });
             }
